@@ -1,0 +1,58 @@
+# plume's keyboard shortcuts: `action = shortcut [shortcut ...]`, one action a line; `#` starts a comment.
+# A shortcut in GTK's writing: <Control>s, <Control><Shift>s, <Alt>Left, F3, <Control>Page_Down.
+# An action left out keeps its default; `action =` with nothing after it has none.
+# Your copy: ~/.config/plume/keys.txt (made on the first start); `reload_keys` reads it again after an edit.
+
+new          = <Control>n
+open         = <Control>o
+quick_open   = <Control>p
+save         = <Control>s
+save_as      = <Control><Shift>s
+save_all     = <Control><Alt>s
+close        = <Control>w
+quit         = <Control>q
+reload       = <Control><Shift>r
+
+next_file    = <Control>Page_Down <Control>Tab
+prev_file    = <Control>Page_Up <Control><Shift>Tab
+toggle_files = F9
+files_or_folder = <Shift>F9
+
+find         = <Control>f
+find_next    = F3 <Control>g
+find_prev    = <Shift>F3 <Control><Shift>g
+replace      = <Control>h
+goto_line    = <Control>l
+
+duplicate_line = <Control><Shift>d
+delete_line    = <Control><Shift>k
+move_line_up   = <Alt>Up
+move_line_down = <Alt>Down
+toggle_comment = <Control>slash
+wrap_lines     = <Alt>z
+
+# lines changed since the last git commit (the bar beside the line numbers)
+next_change  = <Alt>Page_Down
+prev_change  = <Alt>Page_Up
+
+zoom_in      = <Control><Alt>plus <Control><Alt>equal <Control><Alt>KP_Add
+zoom_out     = <Control><Alt>minus <Control><Alt>KP_Subtract
+zoom_reset   = <Control>0
+
+# main/more pairs: the cursor to the next / previous group line (the other half follows); in other files they zoom
+next_group   = <Control>plus <Control>equal <Control>KP_Add
+prev_group   = <Control>minus <Control>KP_Subtract
+
+# main/more pairs: move the item, the group or the selected lines under the cursor to the other file
+move_item    = <Control>m
+other_side   = <Control>e
+# dictionaries: concepts <-> the files' text
+toggle_view  = <Control>t
+
+edit_keys    = <Control>comma
+reload_keys  = <Control><Shift>comma
+
+# main/more pairs: a click with this held moves the item or group clicked (Control, Alt, Shift, Super)
+move_click   = <Control>
+# main/more pairs: the key that moves the item, group or selected lines at the cursor (only in a pair: Tab writes nothing there)
+move_key     = Tab

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=plume
+GenericName=Text Editor
+Comment=Line numbers, main/more list pairs side by side, dictionaries across languages
+Exec=plume %F
+Icon=accessories-text-editor
+Terminal=false
+Categories=Utility;TextEditor;GTK;
+MimeType=text/plain;text/csv;text/markdown;
+StartupNotify=true
