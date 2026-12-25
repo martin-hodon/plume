@@ -11,6 +11,7 @@ mod folder;
 mod keys;
 mod pair;
 mod quickopen;
+mod words;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -27,6 +28,8 @@ fn main() -> glib::ExitCode {
                 return (s.clone(), false);
             }
             sourceview5::init();
+            // (the feather: data/io.github.plume.Editor.svg, installed into the icon theme by install.sh)
+            gtk::Window::set_default_icon_name("io.github.plume.Editor");
             let s = app::App::new(a);
             *state.borrow_mut() = Some(s.clone());
             (s, true)

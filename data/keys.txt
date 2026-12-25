@@ -42,6 +42,8 @@ zoom_reset   = <Control>0
 # main/more pairs: the cursor to the next / previous group line (the other half follows); in other files they zoom
 next_group   = <Control>plus <Control>equal <Control>KP_Add
 prev_group   = <Control>minus <Control>KP_Subtract
+# the rows of the group the cursor is in (the innermost; the whole list if it has no groups), or the selected lines, in alphabetical order
+sort_group   = <Alt>s
 
 # main/more pairs: move the item, the group or the selected lines under the cursor to the other file
 move_item    = <Control>m
@@ -51,6 +53,8 @@ toggle_view  = <Control>t
 
 edit_keys    = <Control>comma
 reload_keys  = <Control><Shift>comma
+# what a word and a sentence are, by file (data/words.txt): its copy in ~/.config/plume/words.txt
+edit_words   =
 
 # main/more pairs: a click with this held moves the item or group clicked (Control, Alt, Shift, Super)
 move_click   = <Control>

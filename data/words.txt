@@ -1,0 +1,18 @@
+# What a word and a sentence are, by file. A double-click selects a word, a triple-click a sentence;
+# Ctrl+Left/Right move over words, Ctrl+Backspace/Delete delete them (Shift: select).
+#
+#   GLOB  word     = DEF
+#   GLOB  sentence = DEF
+#
+# DEF:  default          GTK's own (words by spaces and punctuation; a triple-click the line)
+#       line             the whole line
+#       cell SEP         the cells between SEPs (`\t` a tab); a cell that starts with " runs to its closing quote
+#       regex PATTERN    each match of PATTERN in a line, e.g. regex [\w-]+   (PCRE)
+# GLOB: on the file's name (*.csv), or on its whole path if it has a / (*/data/map/*.csv). `*` any run, `?` one char.
+# The first line that fits a file wins; a file no line fits keeps GTK's own words.
+# Your copy: ~/.config/plume/words.txt (made on the first start), read before these; saving it applies it.
+
+*.csv   word     = cell ,
+*.csv   sentence = line
+*.tsv   word     = cell \t
+*.tsv   sentence = line

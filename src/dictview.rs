@@ -1,48 +1,96 @@
-//! A dictionary across languages as one page: its sections on the left, a section's concepts on the right -- each
-//! concept its entry in every language, editable in place (Enter in an empty one adds it to that language's file,
-//! Enter in an emptied one deletes the line) -- and the files' own text in tabs (`toggle_view`).
+//! A dictionary across languages as one page: its sections on the left; the section chosen as ROWS on the right -- a
+//! concept a row, `concept | primary language's entry | the others' ...` for the languages shown -- in two lists, MAIN
+//! above and MORE below, split by the PRIMARY language: a concept is in main when its family in the primary
+//! language is in that language's main file, else (in its more file, or the primary has no entry for it) in more.
+//! The primary's text in the normal colour, the others' dimmer and in italics. An entry is edited in place (Enter in
+//! an empty one adds it -- to that language's more file --, Enter in an emptied one deletes the line); Ctrl+click on a
+//! row, or the move key (Tab) in it, moves the primary language's family to its other file (Ctrl+Z undoes it).
+//! The files' own text in tabs (`toggle_view`): a language in halves as its pair, main beside more.
 
 use crate::dict;
 use crate::file::{self, FileBuf};
-use gtk::glib;
+use crate::pair;
 use gtk::prelude::*;
+use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 const MAX_FOUND: usize = 300; // (concepts shown for a search across all sections: enough, and a page stays light)
 
+/// The page's look: the other languages' text dimmer and italic (in the light and the dark theme alike: by opacity),
+/// the primary's header bold, a moved row lit a moment.
+const CSS: &str = "
+entry.plume-other > text { opacity: 0.62; font-style: italic; }
+label.plume-other { opacity: 0.62; font-style: italic; }
+button.plume-head { padding: 2px 6px; min-height: 0; }
+button.plume-head.plume-primary label { font-weight: bold; }
+box.plume-row { padding: 3px 4px; border-radius: 6px; }
+box.plume-row:hover { background-color: alpha(currentColor, 0.04); }
+box.plume-row.plume-moved { background-color: rgba(246, 211, 45, 0.40); }
+label.plume-gap { color: #c01c28; }
+";
+
+/// What a row stands for: its concept, and the primary language's entry (its file, its line) if it has one.
+struct RowInfo {
+    key: String,
+    primary: Option<(usize, usize)>,
+}
+
+type MoveHook = Box<dyn Fn(usize, usize) -> Option<bool>>;
+
 pub struct DictView {
     pub langs: Vec<String>,
     pub files: Vec<Rc<FileBuf>>,
+    /// each language's files (indices into `files`): [main, more], or [the file]
+    pub halves: Vec<Vec<usize>>,
     pub views: Vec<sourceview5::View>,
+    /// the halves' headings (a file each; None: a language in one file)
+    pub heads: Vec<Option<gtk::Label>>,
     pub page: gtk::Box,
     pub stack: gtk::Stack,
     pub notebook: gtk::Notebook,
     secs: gtk::ListBox,
-    grid_scroll: gtk::ScrolledWindow,
+    main_scroll: gtk::ScrolledWindow,
+    more_scroll: gtk::ScrolledWindow,
+    main_title: gtk::Label,
+    more_title: gtk::Label,
     filter: gtk::SearchEntry,
     gaps_only: gtk::CheckButton,
+    primary_dd: gtk::DropDown,
+    primary: Cell<usize>,
     shown: RefCell<Vec<bool>>,
     section: RefCell<String>,
     names: RefCell<Vec<String>>,
+    /// the concept index's sections (the tie-break of a topic's halves)
+    order: HashMap<String, usize>,
+    rows: RefCell<Vec<RowInfo>>,
+    /// a concept just moved: its row lit when the lists are made again
+    flash_key: RefCell<Option<String>>,
     quiet: Cell<bool>,
     me: RefCell<Weak<DictView>>,
+    /// the window's: move the family at (file, line) to its other half -- Some(to more) if moved
+    pub on_move: RefCell<Option<MoveHook>>,
+    /// the window's joint undo (redo): true if it undid a move
+    pub on_undo: RefCell<Option<Box<dyn Fn(bool) -> bool>>>,
+    pub on_say: RefCell<Option<Box<dyn Fn(&str)>>>,
+    /// is this the move key (Some: a key and its modifiers) or the move click's modifier (None)?
+    pub is_move: RefCell<Option<Box<dyn Fn(Option<gdk::Key>, gdk::ModifierType) -> bool>>>,
+    /// the primary language changed (the session remembers it)
+    pub on_primary: RefCell<Option<Box<dyn Fn()>>>,
 }
 
-/// The files' texts, and their lines and sections (what every view of the page is made from).
+/// Each language's topic as one text (its halves merged).
 struct Snapshot {
-    texts: Vec<String>,
-}
-
-impl Snapshot {
-    fn lines(&self) -> Vec<Vec<&str>> {
-        self.texts.iter().map(|t| t.split('\n').collect()).collect()
-    }
+    merged: Vec<dict::Merged>,
 }
 
 impl DictView {
-    pub fn new(langs: Vec<String>, files: Vec<Rc<FileBuf>>) -> Rc<DictView> {
+    pub fn new(langs: Vec<String>, files: Vec<Rc<FileBuf>>, halves: Vec<Vec<usize>>, order: HashMap<String, usize>) -> Rc<DictView> {
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let css = gtk::CssProvider::new();
+        css.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&gtk::prelude::WidgetExt::display(&page), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         let bar = gtk::Box::builder().spacing(6).margin_start(6).margin_end(6).margin_top(4).margin_bottom(4).build();
         let stack = gtk::Stack::new();
         let switcher = gtk::StackSwitcher::builder().stack(&stack).build();
@@ -52,6 +100,11 @@ impl DictView {
         let gaps_only = gtk::CheckButton::with_label("gaps only");
         gaps_only.set_tooltip_text(Some("only the concepts some shown language has no entry for"));
         bar.append(&gaps_only);
+        bar.append(&gtk::Label::builder().label("primary").css_classes(["dim-label"]).margin_start(12).build());
+        let names: Vec<&str> = langs.iter().map(String::as_str).collect();
+        let primary_dd = gtk::DropDown::from_strings(&names);
+        primary_dd.set_tooltip_text(Some("the language whose main/more files split the rows into main and more (or click a language's header)"));
+        bar.append(&primary_dd);
         let langs_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         langs_box.add_css_class("linked");
         bar.append(&gtk::Label::builder().label("languages").css_classes(["dim-label"]).margin_start(12).build());
@@ -61,23 +114,65 @@ impl DictView {
 
         let secs = gtk::ListBox::new();
         secs.add_css_class("navigation-sidebar");
-        let grid_scroll = gtk::ScrolledWindow::builder().hexpand(true).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+        // (the rows: main above, more below)
+        let list = |title: &gtk::Label| {
+            let sw = gtk::ScrolledWindow::builder().hexpand(true).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            b.append(title);
+            b.append(&sw);
+            (sw, b)
+        };
+        let title = || gtk::Label::builder().xalign(0.0).margin_start(10).margin_top(4).margin_bottom(2).build();
+        let (main_title, more_title) = (title(), title());
+        let (main_scroll, main_box) = list(&main_title);
+        let (more_scroll, more_box) = list(&more_title);
+        let lists = gtk::Paned::builder().orientation(gtk::Orientation::Vertical).start_child(&main_box).end_child(&more_box).wide_handle(true).build();
+        lists.connect_map(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.set_position(p.height() / 2));
+        });
         let paned = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&gtk::ScrolledWindow::builder().child(&secs).width_request(200).hscrollbar_policy(gtk::PolicyType::Never).build())
-            .end_child(&grid_scroll)
+            .end_child(&lists)
             .resize_start_child(false)
             .shrink_start_child(false)
             .position(240)
             .build();
         stack.add_titled(&paned, Some("concepts"), "Concepts");
 
+        // (the files' text: a tab a language; one in halves its pair, main beside more)
         let notebook = gtk::Notebook::builder().scrollable(true).build();
         let mut views = vec![];
-        for (l, f) in langs.iter().zip(&files) {
-            let v = f.view();
-            notebook.append_page(&file::scrolled(&v), Some(&gtk::Label::new(Some(l))));
-            views.push(v);
+        let mut heads: Vec<Option<gtk::Label>> = vec![];
+        for (l, hs) in langs.iter().zip(&halves) {
+            if hs.len() == 2 {
+                let p = gtk::Paned::new(gtk::Orientation::Horizontal);
+                for &fi in hs {
+                    let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    let h = gtk::Label::builder().xalign(0.0).margin_start(8).margin_top(3).margin_bottom(3).build();
+                    b.append(&h);
+                    let v = files[fi].view();
+                    b.append(&file::scrolled(&v));
+                    views.push(v);
+                    heads.push(Some(h));
+                    if p.start_child().is_none() {
+                        p.set_start_child(Some(&b));
+                    } else {
+                        p.set_end_child(Some(&b));
+                    }
+                }
+                p.connect_map(|p| {
+                    let p = p.clone();
+                    glib::idle_add_local_once(move || p.set_position(p.width() / 2));
+                });
+                notebook.append_page(&p, Some(&gtk::Label::new(Some(&format!("{l}  main ⇄ more")))));
+            } else {
+                let v = files[hs[0]].view();
+                notebook.append_page(&file::scrolled(&v), Some(&gtk::Label::new(Some(l))));
+                views.push(v);
+                heads.push(None);
+            }
         }
         stack.add_titled(&notebook, Some("text"), "Text");
         stack.set_vexpand(true);
@@ -87,18 +182,33 @@ impl DictView {
             shown: RefCell::new(vec![true; langs.len()]),
             langs,
             files,
+            halves,
             views,
+            heads,
             page,
             stack,
             notebook,
             secs,
-            grid_scroll,
+            main_scroll,
+            more_scroll,
+            main_title,
+            more_title,
             filter,
             gaps_only,
+            primary_dd,
+            primary: Cell::new(0),
             section: RefCell::new(String::new()),
             names: RefCell::new(vec![]),
+            order,
+            rows: RefCell::default(),
+            flash_key: RefCell::default(),
             quiet: Cell::new(false),
             me: RefCell::new(Weak::new()),
+            on_move: RefCell::default(),
+            on_undo: RefCell::default(),
+            on_say: RefCell::default(),
+            is_move: RefCell::default(),
+            on_primary: RefCell::default(),
         });
         *me.me.borrow_mut() = Rc::downgrade(&me);
 
@@ -114,6 +224,20 @@ impl DictView {
             langs_box.append(&t);
         }
         let w = Rc::downgrade(&me);
+        me.primary_dd.connect_selected_notify(move |dd| {
+            if let Some(d) = w.upgrade() {
+                let i = dd.selected() as usize;
+                if i < d.langs.len() && i != d.primary.get() {
+                    d.primary.set(i);
+                    d.refresh();
+                    d.show_rows(true); // (the lists from their tops: they are other lists now)
+                    if let Some(f) = d.on_primary.borrow().as_ref() {
+                        f();
+                    }
+                }
+            }
+        });
+        let w = Rc::downgrade(&me);
         me.secs.connect_row_selected(move |_, row| {
             let (Some(d), Some(row)) = (w.upgrade(), row) else { return };
             if d.quiet.get() {
@@ -121,12 +245,12 @@ impl DictView {
             }
             let name = d.names.borrow().get(row.index() as usize).cloned().unwrap_or_default();
             *d.section.borrow_mut() = name;
-            d.show_grid(true);
+            d.show_rows(true);
         });
         let w = Rc::downgrade(&me);
         me.filter.connect_search_changed(move |_| {
             if let Some(d) = w.upgrade() {
-                d.show_grid(true);
+                d.show_rows(true);
             }
         });
         let w = Rc::downgrade(&me);
@@ -143,12 +267,58 @@ impl DictView {
                 }
             }
         });
+        // (Ctrl+Z on the rows: a move undone in both files -- else the entry's own undo)
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = Rc::downgrade(&me);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(d) = w.upgrade() else { return glib::Propagation::Proceed };
+            if d.showing_text() {
+                return glib::Propagation::Proceed;
+            }
+            let state = state & gtk::accelerator_get_default_mod_mask();
+            let (k, ctrl, shift) = (key.to_lower(), gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::SHIFT_MASK);
+            let undo = state == ctrl && k == gdk::Key::z;
+            let redo = (state == ctrl | shift && k == gdk::Key::z) || (state == ctrl && k == gdk::Key::y);
+            if undo || redo {
+                let done = d.on_undo.borrow().as_ref().is_some_and(|f| f(redo));
+                if done {
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        me.page.add_controller(keys);
         me.refresh();
         me
     }
 
+    fn say(&self, m: &str) {
+        if let Some(f) = self.on_say.borrow().as_ref() {
+            f(m);
+        }
+    }
+
     fn snapshot(&self) -> Snapshot {
-        Snapshot { texts: self.files.iter().map(|f| f.text()).collect() }
+        let texts: Vec<String> = self.files.iter().map(|f| f.text()).collect();
+        let merged = self.halves.iter().map(|hs| dict::merge(&hs.iter().map(|&fi| texts[fi].as_str()).collect::<Vec<_>>(), &self.order)).collect();
+        Snapshot { merged }
+    }
+
+    /// The language a file is of.
+    pub fn lang_of(&self, fi: usize) -> Option<&str> {
+        self.halves.iter().position(|hs| hs.contains(&fi)).map(|li| self.langs[li].as_str())
+    }
+
+    pub fn primary_lang(&self) -> String {
+        self.langs[self.primary.get()].clone()
+    }
+
+    /// The primary language by its name (one this topic has).
+    pub fn set_primary(&self, lang: &str) {
+        if let Some(i) = self.langs.iter().position(|l| l == lang) {
+            self.primary_dd.set_selected(i as u32); // (-> the rows made again)
+        }
     }
 
     pub fn toggle_view(&self) {
@@ -160,16 +330,54 @@ impl DictView {
         self.stack.visible_child_name().as_deref() == Some("text")
     }
 
-    /// The view of the text tab shown.
+    /// The text tab shown: its language.
     pub fn text_view(&self) -> usize {
         self.notebook.current_page().map_or(0, |p| p as usize)
     }
 
-    /// Read the files again: the sections' list (their counts) and the concepts shown.
+    /// A move done or undone by the window: the rows made again, where they were.
+    pub fn moved(&self) {
+        if !self.showing_text() {
+            self.refresh();
+        }
+    }
+
+    /// The languages in the rows' order: the primary first, then the others as the topic has them.
+    fn columns(&self) -> Vec<usize> {
+        let p = self.primary.get();
+        std::iter::once(p).chain((0..self.langs.len()).filter(|&i| i != p)).collect()
+    }
+
+    /// A section's concepts, the primary language's order first: each one's entries by language (lines of its merged
+    /// text), and whether it is in main.
+    fn concepts_of(&self, snap: &Snapshot, parsed: &[Vec<dict::Section>], name: &str) -> Vec<(dict::Concept, bool)> {
+        let cols = self.columns();
+        let lines: Vec<Vec<&str>> = cols.iter().map(|&li| snap.merged[li].strs()).collect();
+        let secs: Vec<Vec<dict::Section>> =
+            cols.iter().map(|&li| parsed[li].iter().map(|s| dict::Section { name: s.name.clone(), head: s.head, end: s.end, entries: s.entries.clone() }).collect()).collect();
+        let p = self.primary.get();
+        dict::concepts(&lines, &secs, name)
+            .into_iter()
+            .map(|c| {
+                // (back in the languages' order)
+                let mut cells = vec![vec![]; self.langs.len()];
+                for (k, e) in c.cells.into_iter().enumerate() {
+                    cells[cols[k]] = e;
+                }
+                let in_main = cells[p].first().and_then(|&e| snap.merged[p].src[e]).is_some_and(|(half, _)| half == 0 && self.halves[p].len() == 2);
+                (dict::Concept { key: c.key, cells }, in_main)
+            })
+            .collect()
+    }
+
+    fn parse(&self, snap: &Snapshot) -> Vec<Vec<dict::Section>> {
+        snap.merged.iter().zip(&self.halves).map(|(m, hs)| dict::sections_by(&m.strs(), hs.len() == 2)).collect()
+    }
+
+    /// Read the files again: the sections' list (their counts) and the rows shown.
     pub fn refresh(&self) {
         let snap = self.snapshot();
-        let lines = snap.lines();
-        let parsed: Vec<Vec<dict::Section>> = lines.iter().map(|l| dict::sections(l)).collect();
+        let parsed = self.parse(&snap);
         let names = dict::section_names(&parsed);
         let shown = self.shown.borrow().clone();
         self.quiet.set(true);
@@ -179,12 +387,16 @@ impl DictView {
         let current = self.section.borrow().clone();
         let mut select = None;
         for (i, n) in names.iter().enumerate() {
-            let cs = dict::concepts(&lines, &parsed, n);
-            let gaps = cs.iter().filter(|c| c.cells.iter().zip(&shown).any(|(e, s)| *s && e.is_empty())).count();
+            let cs = self.concepts_of(&snap, &parsed, n);
+            let gaps = cs.iter().filter(|(c, _)| c.cells.iter().zip(&shown).any(|(e, s)| *s && e.is_empty())).count();
+            let mains = cs.iter().filter(|(_, m)| *m).count();
             let b = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            b.append(&gtk::Label::builder().label(n).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build());
-            let info = if gaps > 0 { format!("{} · {gaps} gaps", cs.len()) } else { cs.len().to_string() };
-            b.append(&gtk::Label::builder().label(info).css_classes(["dim-label", "caption"]).build());
+            b.append(&gtk::Label::builder().label(n).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).tooltip_text(n).build());
+            let mut info = format!("{mains} · {}", cs.len() - mains);
+            if gaps > 0 {
+                info.push_str(&format!(" · {gaps} gaps"));
+            }
+            b.append(&gtk::Label::builder().label(info).css_classes(["dim-label", "caption"]).tooltip_text("main · more (by the primary language) · concepts some language lacks").build());
             self.secs.append(&b);
             if *n == current {
                 select = Some(i);
@@ -197,27 +409,66 @@ impl DictView {
         *self.section.borrow_mut() = names.get(select).cloned().unwrap_or_default();
         *self.names.borrow_mut() = names;
         self.quiet.set(false);
-        self.show_grid(false);
+        self.show_rows(false);
     }
 
-    /// The concepts of the section chosen -- or, searching, of every section -- in a grid of entries.
-    fn show_grid(&self, to_top: bool) {
-        let keep = self.grid_scroll.vadjustment().value();
+    /// The header of a list: `concept`, then a button a language shown (the primary's bold; a click makes it primary).
+    fn header(&self, cols: &[usize], shown: &[bool]) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("plume-row");
+        row.append(&gtk::Label::builder().label("concept").xalign(0.0).width_chars(20).max_width_chars(20).css_classes(["dim-label", "caption"]).build());
+        let cells = gtk::Box::builder().spacing(6).homogeneous(true).hexpand(true).build();
+        for &li in cols.iter().filter(|&&li| shown[li]) {
+            let primary = li == self.primary.get();
+            let label = if primary { format!("{} · primary", self.langs[li]) } else { self.langs[li].clone() };
+            let b = gtk::Button::builder().label(label).css_classes(["flat", "plume-head"]).halign(gtk::Align::Start).build();
+            if primary {
+                b.add_css_class("plume-primary");
+                b.set_tooltip_text(Some("the primary language: its main/more files split the rows"));
+            } else {
+                b.add_css_class("plume-other");
+                b.set_tooltip_text(Some("make this the primary language"));
+            }
+            let w = self.me.borrow().clone();
+            b.connect_clicked(move |_| {
+                if let Some(d) = w.upgrade() {
+                    d.primary_dd.set_selected(li as u32);
+                }
+            });
+            cells.append(&b);
+        }
+        row.append(&cells);
+        row
+    }
+
+    /// The concepts of the section chosen -- or, searching, of every section -- as rows, main's and more's.
+    fn show_rows(&self, to_top: bool) {
+        let keep = (self.main_scroll.vadjustment().value(), self.more_scroll.vadjustment().value());
         let snap = self.snapshot();
-        let lines = snap.lines();
-        let parsed: Vec<Vec<dict::Section>> = lines.iter().map(|l| dict::sections(l)).collect();
+        let parsed = self.parse(&snap);
         let shown = self.shown.borrow().clone();
         let q = self.filter.text().to_lowercase();
         let gaps_only = self.gaps_only.is_active();
         let section = self.section.borrow().clone();
         let names = if q.is_empty() { vec![section.clone()] } else { self.names.borrow().clone() };
+        let cols = self.columns();
+        let p = self.primary.get();
+        let flash = self.flash_key.borrow_mut().take();
 
-        let grid = gtk::Grid::builder().column_spacing(10).row_spacing(3).margin_start(10).margin_end(10).margin_top(8).margin_bottom(20).build();
-        let mut r = 0;
+        let lists = [gtk::Box::new(gtk::Orientation::Vertical, 1), gtk::Box::new(gtk::Orientation::Vertical, 1)];
+        for l in &lists {
+            l.set_margin_start(8);
+            l.set_margin_end(8);
+            l.set_margin_bottom(16);
+            l.append(&self.header(&cols, &shown));
+        }
+        let mut infos: Vec<RowInfo> = vec![];
+        let mut counts = [0usize; 2];
         let mut found = 0;
-        for name in &names {
-            let mut head_done = q.is_empty();
-            for c in dict::concepts(&lines, &parsed, name) {
+        let mut lit: Vec<gtk::Box> = vec![];
+        'names: for name in &names {
+            let mut head_done = [q.is_empty(); 2];
+            for (c, in_main) in self.concepts_of(&snap, &parsed, name) {
                 let missing: Vec<&str> =
                     c.cells.iter().enumerate().filter(|(li, e)| shown[*li] && e.is_empty()).map(|(li, _)| self.langs[li].as_str()).collect();
                 if gaps_only && missing.is_empty() {
@@ -225,79 +476,223 @@ impl DictView {
                 }
                 if !q.is_empty() {
                     let hit = c.key.to_lowercase().contains(&q)
-                        || c.cells.iter().enumerate().any(|(li, es)| es.iter().any(|&e| lines[li][e].to_lowercase().contains(&q)));
+                        || c.cells.iter().enumerate().any(|(li, es)| es.iter().any(|&e| snap.merged[li].lines[e].to_lowercase().contains(&q)));
                     if !hit {
                         continue;
                     }
                     found += 1;
                     if found > MAX_FOUND {
-                        break;
-                    }
-                    if !head_done {
-                        let h = gtk::Label::builder().xalign(0.0).margin_top(10).build();
-                        h.set_markup(&format!("<big><b>{}</b></big>", glib::markup_escape_text(name)));
-                        grid.attach(&h, 0, r, 2, 1);
-                        r += 1;
-                        head_done = true;
+                        break 'names;
                     }
                 }
-                let title = gtk::Label::builder().xalign(0.0).margin_top(8).selectable(true).build();
-                let miss = if missing.is_empty() {
-                    String::new()
-                } else {
-                    format!("   <span foreground=\"#c01c28\" size=\"small\">missing: {}</span>", missing.join(" "))
-                };
-                title.set_markup(&format!("<b>{}</b>{miss}", glib::markup_escape_text(&c.key)));
-                grid.attach(&title, 0, r, 2, 1);
-                r += 1;
-                for (li, es) in c.cells.iter().enumerate() {
-                    if !shown[li] {
-                        continue;
-                    }
-                    grid.attach(&gtk::Label::builder().label(&self.langs[li]).css_classes(["dim-label"]).valign(gtk::Align::Start).margin_top(6).build(), 0, r, 1, 1);
-                    let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                    for &e in es {
-                        col.append(&self.entry_of(li, e, lines[li][e]));
-                    }
-                    if es.is_empty() {
-                        col.append(&self.adder(li, name, &c.key));
-                    }
-                    grid.attach(&col, 1, r, 1, 1);
-                    r += 1;
+                let k = (!in_main) as usize;
+                if !head_done[k] {
+                    let h = gtk::Label::builder().xalign(0.0).margin_top(10).margin_start(4).build();
+                    h.set_markup(&format!("<big><b>{}</b></big>", glib::markup_escape_text(name)));
+                    lists[k].append(&h);
+                    head_done[k] = true;
                 }
+                counts[k] += 1;
+                let primary = c.cells[p].first().and_then(|&e| snap.merged[p].src[e]).map(|(half, line)| (self.halves[p][half], line));
+                let at = infos.len();
+                infos.push(RowInfo { key: c.key.clone(), primary });
+                let row = self.row(at, &c, name, &cols, &shown, &snap, &missing);
+                if flash.as_deref() == Some(c.key.as_str()) {
+                    row.add_css_class("plume-moved");
+                    lit.push(row.clone());
+                }
+                lists[k].append(&row);
             }
         }
-        if r == 0 {
-            grid.attach(&gtk::Label::builder().label(if q.is_empty() { "nothing here" } else { "nothing found" }).css_classes(["dim-label"]).build(), 0, 0, 2, 1);
+        for (k, l) in lists.iter().enumerate() {
+            if counts[k] == 0 {
+                let t = if !q.is_empty() { "nothing found" } else if k == 0 { "nothing in main" } else { "nothing in more" };
+                l.append(&gtk::Label::builder().label(t).css_classes(["dim-label"]).margin_top(12).build());
+            }
         }
-        self.grid_scroll.set_child(Some(&grid));
-        let adj = self.grid_scroll.vadjustment();
+        let lang = &self.langs[p];
+        let split = self.halves[p].len() == 2;
+        self.main_title.set_markup(&format!("<b>main</b>  <small>{} concepts · in {lang}'s main file</small>", counts[0]));
+        let more_note = if split { format!("in {lang}'s more file, or not in {lang}") } else { format!("{lang} is one file: no main/more") };
+        self.more_title.set_markup(&format!("<b>more</b>  <small>{} concepts · {more_note}</small>", counts[1]));
+        *self.rows.borrow_mut() = infos;
+        self.main_scroll.set_child(Some(&lists[0]));
+        self.more_scroll.set_child(Some(&lists[1]));
+        let adjs = (self.main_scroll.vadjustment(), self.more_scroll.vadjustment());
         if to_top {
-            adj.set_value(0.0);
+            adjs.0.set_value(0.0);
+            adjs.1.set_value(0.0);
         } else {
-            glib::idle_add_local_once(move || adj.set_value(keep));
+            glib::idle_add_local_once(move || {
+                adjs.0.set_value(keep.0);
+                adjs.1.set_value(keep.1);
+            });
+        }
+        if let Some(r) = lit.first() {
+            // (the focus on the moved row: Ctrl+Z, Tab go on from there)
+            let mut w = r.first_child();
+            while let Some(x) = w {
+                if let Some(e) = x.downcast_ref::<gtk::Entry>() {
+                    e.grab_focus_without_selecting();
+                    break;
+                }
+                w = x.first_child().or_else(|| x.next_sibling()).or_else(|| x.parent().and_then(|p| p.next_sibling()));
+            }
+            let (r, sw) = (r.clone(), if counts_moved_main(&lists[0], r) { self.main_scroll.clone() } else { self.more_scroll.clone() });
+            glib::idle_add_local_once(move || {
+                if let Some(b) = r.compute_bounds(&sw) {
+                    let adj = sw.vadjustment();
+                    let y = b.y() as f64 + adj.value();
+                    if y < adj.value() || y + b.height() as f64 > adj.value() + adj.page_size() {
+                        adj.set_value((y - adj.page_size() / 3.0).max(0.0));
+                    }
+                }
+            });
+        }
+        if !lit.is_empty() {
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1600), move || {
+                for r in lit {
+                    r.remove_css_class("plume-moved");
+                }
+            });
         }
     }
 
-    /// An entry's line, editable: each change goes into its file at once; Enter on an emptied one deletes the line.
-    fn entry_of(&self, li: usize, line: usize, text: &str) -> gtk::Entry {
-        let e = gtk::Entry::builder().text(text).hexpand(true).width_chars(10).css_classes(["monospace"]).build();
-        let buf = self.files[li].buf.clone();
-        e.connect_changed(move |e| file::set_line(&buf, line, &e.text()));
-        let w = self.me.borrow().clone();
-        let buf = self.files[li].buf.clone();
-        e.connect_activate(move |e| {
-            if e.text().is_empty() {
-                file::delete_line(&buf, line);
-                if let Some(d) = w.upgrade() {
-                    glib::idle_add_local_once(move || d.refresh());
+    /// A concept's row: its name (and what it lacks), then its entry in each language shown -- the primary's first,
+    /// in the normal colour, the others' dimmer.
+    #[allow(clippy::too_many_arguments)]
+    fn row(&self, at: usize, c: &dict::Concept, section: &str, cols: &[usize], shown: &[bool], snap: &Snapshot, missing: &[&str]) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("plume-row");
+        row.set_widget_name(&format!("row-{at}"));
+        let name = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        name.append(&gtk::Label::builder().label(&c.key).xalign(0.0).width_chars(20).max_width_chars(20).wrap(true).css_classes(["heading"]).build());
+        if !missing.is_empty() {
+            let m = gtk::Label::builder().label(format!("missing: {}", missing.join(" "))).xalign(0.0).css_classes(["caption", "plume-gap"]).build();
+            name.append(&m);
+        }
+        row.append(&name);
+        let cells = gtk::Box::builder().spacing(6).homogeneous(true).hexpand(true).build();
+        let p = self.primary.get();
+        for &li in cols.iter().filter(|&&li| shown[li]) {
+            let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            for &e in &c.cells[li] {
+                if let Some((half, line)) = snap.merged[li].src[e] {
+                    let en = self.entry_of(li, self.halves[li][half], line, &snap.merged[li].lines[e]);
+                    if li != p {
+                        en.add_css_class("plume-other");
+                    }
+                    col.append(&en);
                 }
             }
+            if c.cells[li].is_empty() {
+                let en = self.adder(li, section, &c.key);
+                if li != p {
+                    en.add_css_class("plume-other");
+                }
+                col.append(&en);
+            }
+            cells.append(&col);
+        }
+        row.append(&cells);
+        // (Ctrl+click on it, or the move key in it: the primary language's family to its other file)
+        let g = gtk::GestureClick::builder().button(1).propagation_phase(gtk::PropagationPhase::Capture).build();
+        let w = self.me.borrow().clone();
+        g.connect_pressed(move |g, n, _, _| {
+            let Some(d) = w.upgrade() else { return };
+            let state = g.current_event_state() & gtk::accelerator_get_default_mod_mask();
+            if n == 1 && d.is_move.borrow().as_ref().is_some_and(|f| f(None, state)) {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                let dd = d.clone();
+                glib::idle_add_local_once(move || dd.move_row(at)); // (the row is rebuilt: not in its own handler)
+            }
+        });
+        row.add_controller(g);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = self.me.borrow().clone();
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(d) = w.upgrade() else { return glib::Propagation::Proceed };
+            let state = state & gtk::accelerator_get_default_mod_mask();
+            if d.is_move.borrow().as_ref().is_some_and(|f| f(Some(key), state)) {
+                let dd = d.clone();
+                glib::idle_add_local_once(move || dd.move_row(at));
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        row.add_controller(keys);
+        row
+    }
+
+    /// The row the focus is in (move_item, Ctrl+M, the Move button): moved.
+    pub fn move_focused(&self) {
+        let mut w = self.page.root().and_then(|r| gtk::prelude::RootExt::focus(&r));
+        while let Some(x) = w {
+            if let Some(n) = x.widget_name().strip_prefix("row-").and_then(|n| n.parse::<usize>().ok()) {
+                self.move_row(n);
+                return;
+            }
+            w = x.parent();
+        }
+        self.say("move_item: click into a row first (or Ctrl+click it): its primary language's family moves");
+    }
+
+    /// Row `at`'s concept: the primary language's family to that language's other file.
+    fn move_row(&self, at: usize) {
+        let (key, primary) = match self.rows.borrow().get(at) {
+            Some(r) => (r.key.clone(), r.primary),
+            None => return,
+        };
+        let lang = self.primary_lang();
+        let Some((fi, line)) = primary else {
+            self.say(&format!("`{key}`: {lang}, the primary language, has no entry for it -- nothing moves"));
+            return;
+        };
+        if self.halves[self.primary.get()].len() != 2 {
+            self.say(&format!("{lang}'s topic is one file, not main ⇄ more halves: nothing to move"));
+            return;
+        }
+        let done = self.on_move.borrow().as_ref().and_then(|f| f(fi, line));
+        if done.is_some() {
+            *self.flash_key.borrow_mut() = Some(key);
+            self.refresh();
+        }
+    }
+
+    /// An entry's line, editable: each change goes into its file at once; Enter on an emptied one deletes the line (a
+    /// half's section left with no entry: its heading too).
+    fn entry_of(&self, li: usize, fi: usize, line: usize, text: &str) -> gtk::Entry {
+        let e = gtk::Entry::builder().text(text).hexpand(true).width_chars(10).tooltip_text(text).css_classes(["monospace"]).build();
+        let buf = self.files[fi].buf.clone();
+        e.connect_changed(move |e| file::set_line(&buf, line, &e.text()));
+        let w = self.me.borrow().clone();
+        let split = self.halves[li].len() == 2;
+        e.connect_activate(move |e| {
+            if !e.text().is_empty() {
+                return;
+            }
+            let Some(d) = w.upgrade() else { return };
+            let f = &d.files[fi];
+            if split {
+                let old = f.text();
+                let mut ls: Vec<&str> = old.split('\n').collect();
+                if line < ls.len() {
+                    ls.remove(line);
+                }
+                let mut s = pair::Side::of(&ls.join("\n"), pair::Format::Dict);
+                pair::drop_empty_groups(&mut s);
+                file::replace_text(&f.buf, &old, &s.text());
+            } else {
+                file::delete_line(&f.buf, line);
+            }
+            glib::idle_add_local_once(move || d.refresh());
         });
         e
     }
 
-    /// An empty entry where a language has none: Enter puts what was written into its file, in the section.
+    /// An empty entry where a language has none: Enter puts what was written into its file -- a language in halves: its
+    /// more file -- at the end of the section (made, in the sections' order, if that file has none).
     fn adder(&self, li: usize, section: &str, key: &str) -> gtk::Entry {
         let e = gtk::Entry::builder().placeholder_text(format!("add · … = {key}")).hexpand(true).width_chars(10).css_classes(["monospace"]).build();
         let w = self.me.borrow().clone();
@@ -308,13 +703,22 @@ impl DictView {
             if t.trim().is_empty() {
                 return;
             }
-            let snap = d.snapshot();
-            let lines = snap.lines();
-            let parsed: Vec<dict::Section> = dict::sections(&lines[li]);
-            let (at, add) = dict::insertion(&lines[li], &parsed, &d.names.borrow(), &section, &t);
-            file::insert_lines(&d.files[li].buf, at, &add);
+            let split = d.halves[li].len() == 2;
+            let fi = *d.halves[li].last().unwrap();
+            let text = d.files[fi].text();
+            let lines: Vec<&str> = text.split('\n').collect();
+            let secs = dict::sections_by(&lines, split);
+            let (at, add) = dict::insertion_by(&lines, &secs, &d.names.borrow(), &section, &t, split.then_some(true));
+            file::insert_lines(&d.files[fi].buf, at, &add);
+            let half = if split { " (more)" } else { "" };
+            d.say(&format!("added to {}{half}: {t}", d.files[fi].name()));
             glib::idle_add_local_once(move || d.refresh());
         });
         e
     }
+}
+
+/// Is `row` in the list `main`?
+fn counts_moved_main(main: &gtk::Box, row: &gtk::Box) -> bool {
+    row.parent().is_some_and(|p| p == *main.upcast_ref::<gtk::Widget>())
 }

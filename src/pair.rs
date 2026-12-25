@@ -14,6 +14,11 @@
 //! numeric column sorted the same way in every group, else by name), and leaves no empty group behind. Blank lines
 //! between groups are kept as the files have them (per level: welle's cities have one before a country, none before
 //! a state).
+//!
+//! A DICTIONARY's topic in two halves (welle's `data/dictionaries/<lang>/life/animals.main.txt` + `.more.txt`,
+//! `Format::Dict`) is a pair too: every `#` line is a section (level 0; as welle's pairs.py reads them), an item is a
+//! FAMILY -- a root line `FREQ POS WORD ... = ...` and the `- ` lines under it, moved as one -- placed in its section
+//! by FREQ (after the last family of FREQ <= its own), the sections parted by one blank line.
 
 /// What a line is.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,24 +49,63 @@ pub fn group_of(line: &str) -> Option<(u8, String)> {
     None
 }
 
+/// What a pair's files are: a CSV list (a header row), a text list, or a dictionary's topic (see the top).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Format {
+    Csv,
+    Text,
+    Dict,
+}
+
+impl Format {
+    /// By the file's name, and its text: a CSV (TSV); a dictionary's half -- a `.txt` whose `#` lines are sections and
+    /// most other lines entries `... = ...` (or under a `dictionaries` folder); else a text list.
+    pub fn guess(path: &std::path::Path, text: &str) -> Format {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ext == "csv" || ext == "tsv" {
+            return Format::Csv;
+        }
+        if ext != "txt" {
+            return Format::Text;
+        }
+        if path.components().any(|c| c.as_os_str() == "dictionaries") && !path.components().any(|c| c.as_os_str() == "rules") {
+            return Format::Dict;
+        }
+        let body: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let entries = body.iter().filter(|l| !l.starts_with('#') && l.contains(" = ")).count();
+        let heads = body.iter().filter(|l| l.starts_with("# ")).count();
+        if heads > 0 && entries > 0 && entries * 2 >= body.len() - heads {
+            Format::Dict
+        } else {
+            Format::Text
+        }
+    }
+}
+
 /// One file of a pair, as lines and what each is.
 #[derive(Clone, Debug)]
 pub struct Side {
     pub lines: Vec<String>,
     pub kinds: Vec<Kind>,
     csv: bool,
+    dict: bool,
     newline_end: bool,
 }
 
 impl Side {
     pub fn new(text: &str, csv: bool) -> Side {
+        Side::of(text, if csv { Format::Csv } else { Format::Text })
+    }
+
+    pub fn of(text: &str, fmt: Format) -> Side {
         let newline_end = text.ends_with('\n') || text.is_empty();
         let body = text.strip_suffix('\n').unwrap_or(text);
         let lines: Vec<String> = if text.is_empty() { vec![] } else { body.split('\n').map(str::to_string).collect() };
-        let mut s = Side { lines, kinds: vec![], csv, newline_end };
+        let mut s = Side { lines, kinds: vec![], csv: fmt == Format::Csv, dict: fmt == Format::Dict, newline_end };
         s.classify();
         s
     }
+
 
     pub fn text(&self) -> String {
         let mut t = self.lines.join("\n");
@@ -72,6 +116,26 @@ impl Side {
     }
 
     fn classify(&mut self) {
+        if self.dict {
+            // (a dictionary's half: the lines before its first `#` line its preamble; every `#` line a section)
+            let mut kinds = Vec::with_capacity(self.lines.len());
+            let mut pre = true;
+            for l in &self.lines {
+                let t = l.trim_end();
+                pre = pre && !t.starts_with('#');
+                kinds.push(if pre {
+                    Kind::Pre
+                } else if t.is_empty() {
+                    Kind::Blank
+                } else if t.starts_with('#') {
+                    Kind::Group { level: 0, key: t.to_string() }
+                } else {
+                    Kind::Item
+                });
+            }
+            self.kinds = kinds;
+            return;
+        }
         let mut kinds = Vec::with_capacity(self.lines.len());
         let (mut pre, mut header) = (true, !self.csv);
         for l in &self.lines {
@@ -486,6 +550,9 @@ fn group_label(line: &str) -> String {
 
 /// Per level, do the files put a blank line before a group line of it? (Most such lines, in both files.)
 pub fn blank_style(a: &Side, b: &Side) -> [bool; 3] {
+    if a.dict {
+        return [true, false, false]; // (a dictionary's sections: always one blank line between them)
+    }
     let mut n = [(0usize, 0usize); 3];
     for s in [a, b] {
         let bs = s.body_start();
@@ -569,12 +636,19 @@ fn find_spot(src: &Side, dst: &Side, sp: &Spot) -> Result<(usize, usize), (usize
     }
     let lv = path[d].0;
     let sibs = dst.children(range, lv);
-    let src_order = &sp.sib_orders[d];
+    // (a dictionary: the sections in the order of both halves read as one -- welle's pairs.py)
+    let merged;
+    let src_order = if src.dict {
+        merged = crate::dict::merge_heads(&sp.sib_orders[d], &sibs.iter().map(|&j| dst.key(j).1).collect::<Vec<_>>(), &Default::default());
+        &merged
+    } else {
+        &sp.sib_orders[d]
+    };
     let at_src = |k: &str| src_order.iter().position(|x| x == k);
     let me = at_src(&path[d].1);
     let after = sibs.iter().rev().find(|&&s| matches!((at_src(&dst.key(s).1), me), (Some(x), Some(m)) if x < m));
     let before = sibs.iter().find(|&&s| matches!((at_src(&dst.key(s).1), me), (Some(x), Some(m)) if x > m));
-    let by_label = labels_sorted(src, lv) && labels_sorted(dst, lv);
+    let by_label = !src.dict && labels_sorted(src, lv) && labels_sorted(dst, lv);
     let me_label = group_label(&sp.header_texts[d]);
     let pos = match (after, before) {
         _ if by_label && !sibs.is_empty() => match sibs.iter().find(|&&s| group_label(&dst.lines[s]) > me_label) {
@@ -617,6 +691,9 @@ pub fn counterpart(src: &Side, dst: &Side, i: usize) -> Option<(usize, usize, us
 pub fn move_item(src: &mut Side, dst: &mut Side, i: usize, order: &Order, blank: &[bool; 3]) -> Option<usize> {
     if src.kinds.get(i) != Some(&Kind::Item) {
         return None;
+    }
+    if src.dict {
+        return move_family(src, dst, i, blank);
     }
     let end = if is_child(&src.lines[i]) { i + 1 } else { after_children(src, i) };
     let heads = src.path_at(i);
@@ -678,6 +755,83 @@ pub fn move_item(src: &mut Side, dst: &mut Side, i: usize, order: &Order, blank:
     Some(adopt(dst, range, at))
 }
 
+/// A dictionary entry's FREQ (its first word: 1, 2, 3; a line of none after them all).
+pub fn freq(line: &str) -> u32 {
+    line.trim_start_matches("- ").split(' ').next().and_then(|f| f.parse().ok()).unwrap_or(u32::MAX)
+}
+
+/// The root line of the family line `i` is in (a dictionary's): itself, or the line above its `- ` lines.
+pub fn family_root(s: &Side, i: usize) -> usize {
+    let mut r = i;
+    while r > 0 && is_child(&s.lines[r]) && s.kinds[r - 1] == Kind::Item {
+        r -= 1;
+    }
+    r
+}
+
+/// A dictionary's: move the family line `i` is in (its root and `- ` lines) to the same section of `dst` -- made, in
+/// the sections' order, if `dst` has none -- after the last family there of FREQ <= its own (at the section's top if
+/// none); a section left empty taken out. Returns its root's line in `dst`.
+fn move_family(src: &mut Side, dst: &mut Side, i: usize, blank: &[bool; 3]) -> Option<usize> {
+    let root = family_root(src, i);
+    let end = after_children(src, root);
+    let heads = src.path_at(root);
+    let sp = Spot::new(src, &heads);
+    let path = sp.path.clone();
+    let family: Vec<String> = src.lines[root..end].to_vec();
+    let f = freq(&family[0]);
+    // (where it goes: found before src changes -- the section order is both halves')
+    let spot = find_spot(src, dst, &sp);
+    src.remove(root, end);
+    src.mend(root, blank);
+    for d in (0..path.len()).rev() {
+        if let Some(h) = src.locate(&path[..=d]) {
+            let e = src.extent(h);
+            if !src.has_items(h + 1, e) {
+                src.remove(h, e);
+                src.mend(h, blank);
+            }
+        }
+    }
+    match spot {
+        Ok(range) => {
+            let items = own_items(dst, range.0, range.1);
+            let at = items.iter().rev().find(|&&j| freq(&dst.lines[j]) <= f).map_or_else(|| items.first().copied().unwrap_or(range.0), |&j| after_children(dst, j));
+            dst.insert(at, family);
+            Some(at)
+        }
+        Err((d, pos)) => {
+            let lead = blank[0] && pos > dst.body_start() && dst.kinds[pos - 1] != Kind::Blank;
+            let trail = pos < dst.lines.len() && dst.level(pos).is_some() && blank[0];
+            let mut new: Vec<String> = vec![];
+            if lead {
+                new.push(String::new());
+            }
+            new.extend(sp.header_texts[d..].iter().cloned());
+            let at = pos + new.len();
+            new.extend(family);
+            if trail {
+                new.push(String::new());
+            }
+            dst.insert(pos, new);
+            Some(at)
+        }
+    }
+}
+
+/// Take out every group with no item left (its heading, and the blank lines then too many). Whether any was.
+pub fn drop_empty_groups(s: &mut Side) -> bool {
+    let blank = blank_style(s, s);
+    let mut any = false;
+    while let Some(h) = (s.body_start()..s.lines.len()).rev().find(|&h| s.level(h).is_some() && !s.has_items(h + 1, s.extent(h))) {
+        let e = s.extent(h);
+        s.remove(h, e);
+        s.mend(h, &blank);
+        any = true;
+    }
+    any
+}
+
 /// Move every item of the group opened at line `h` of `src` (its subgroups' too). Returns the first one's line in `dst`.
 pub fn move_group(src: &mut Side, dst: &mut Side, h: usize, order: &Order, blank: &[bool; 3]) -> Option<usize> {
     if src.level(h).is_none() {
@@ -700,6 +854,24 @@ pub fn move_group(src: &mut Side, dst: &mut Side, h: usize, order: &Order, blank
 pub fn move_lines(src: &mut Side, dst: &mut Side, a: usize, b: usize, order: &Order, blank: &[bool; 3]) -> Option<usize> {
     let mut last = None;
     let b = b.min(src.lines.len().saturating_sub(1));
+    if src.dict {
+        // (a family moves whole: each family -- and section -- the lines touch, once, the last first)
+        let mut at: Vec<usize> = (a..=b).filter(|&i| i < src.lines.len()).filter_map(|i| match src.kinds[i] {
+            Kind::Item => Some(family_root(src, i)),
+            Kind::Group { .. } => Some(i),
+            _ => None,
+        }).collect();
+        at.dedup();
+        for &i in at.iter().rev() {
+            let got = match src.kinds.get(i) {
+                Some(Kind::Item) => move_item(src, dst, i, order, blank),
+                Some(Kind::Group { .. }) => move_group(src, dst, i, order, blank),
+                _ => None,
+            };
+            last = got.or(last);
+        }
+        return last;
+    }
     for i in (a..=b).rev() {
         if i >= src.lines.len() {
             continue;
@@ -712,6 +884,82 @@ pub fn move_lines(src: &mut Side, dst: &mut Side, a: usize, b: usize, order: &Or
         last = got.or(last);
     }
     last
+}
+
+/// Order the rows of the group the cursor's line `i` is in (the innermost; the whole body when there are no groups --
+/// in a text, not a list, only the block of rows round `i`)
+/// alphabetically by name: each run of the group's own items -- not those of a group inside it -- sorted in place,
+/// an item's `- ` lines going with it. Blank lines, comments, hand lines (`{Ruhr} ...`) and inner groups stay where they
+/// are and part the runs. The group line (none: the body) and how many items it orders; None if it has none.
+pub fn sort_group(s: &mut Side, i: usize) -> Option<(Option<usize>, usize)> {
+    let i = i.min(s.lines.len().saturating_sub(1));
+    let h = if matches!(s.kinds.get(i), Some(Kind::Group { .. })) { Some(i) } else { s.path_at(i).last().copied() };
+    let (a, b) = match h {
+        Some(h) => (h + 1, s.trimmed_extent(h)),
+        // (a text of no groups -- a grammar's rules, whose blocks between comments can be in an order that means
+        //  something: the adjectives' kinds -- only the block the cursor is in, between blank lines and comments)
+        None if !s.csv => {
+            if s.kinds.get(i) != Some(&Kind::Item) {
+                return None;
+            }
+            let mut a = i;
+            while a > 0 && s.kinds[a - 1] == Kind::Item {
+                a -= 1;
+            }
+            let mut b = i + 1;
+            while b < s.lines.len() && s.kinds[b] == Kind::Item {
+                b += 1;
+            }
+            (a, b)
+        }
+        None => (s.body_start(), s.lines.len()),
+    };
+    let n = sort_runs(s, a, b, true);
+    if n == 0 {
+        return None;
+    }
+    Some((h, n))
+}
+
+/// The selected lines `a..=z`, alphabetically by name: as sort_group does a group's, each run of items between the
+/// lines that stay (group lines, blank lines, comments, `{...}`) sorted in place, `- ` lines with their item. How many
+/// items it orders.
+pub fn sort_lines(s: &mut Side, a: usize, z: usize) -> usize {
+    let b = (z + 1).min(s.lines.len());
+    sort_runs(s, a.min(b), b, false)
+}
+
+/// Sort each run of items in `a..b` by name (see sort_group); `skip_inner`: a group line's rows are left as they are
+/// (else a group line only parts two runs). How many items.
+fn sort_runs(s: &mut Side, a: usize, b: usize, skip_inner: bool) -> usize {
+    let col = s.name_col();
+    let (mut n, mut j) = (0, a);
+    while j < b {
+        if s.kinds[j] != Kind::Item || is_hand(&s.lines[j]) {
+            j = if skip_inner && s.level(j).is_some() { s.extent(j).min(b) } else { j + 1 }; // (an inner group: its rows are its own)
+            continue;
+        }
+        if is_child(&s.lines[j]) {
+            j += 1; // (a `- ` line whose item is above the selection: stays under it)
+            continue;
+        }
+        let start = j;
+        let mut blocks: Vec<Vec<String>> = vec![];
+        while j < b && s.kinds[j] == Kind::Item && !is_hand(&s.lines[j]) {
+            let e = after_children(s, j).min(b);
+            blocks.push(s.lines[j..e].to_vec());
+            j = e;
+        }
+        let key = |bl: &Vec<String>| {
+            let k = name_key(&bl[0], s.csv, col);
+            (k.to_lowercase(), k)
+        };
+        blocks.sort_by_cached_key(key);
+        n += blocks.len();
+        let sorted: Vec<String> = blocks.into_iter().flatten().collect();
+        s.lines.splice(start..j, sorted);
+    }
+    n
 }
 
 #[cfg(test)]
@@ -730,6 +978,47 @@ mod tests {
 
     fn body(s: &Side) -> String {
         s.text()[HEAD.len()..].to_string()
+    }
+
+    #[test]
+    fn sorts_a_texts_block_only() {
+        let mut s = Side::new("# rules\nzeta = 1\nalpha = 2\n\n# kinds, in order\nsize\nopinion\n", false);
+        let at = s.lines.iter().position(|l| l == "alpha = 2").unwrap();
+        assert_eq!(sort_group(&mut s, at), Some((None, 2)));
+        assert_eq!(s.text(), "# rules\nalpha = 2\nzeta = 1\n\n# kinds, in order\nsize\nopinion\n");
+    }
+
+    #[test]
+    fn sorts_selected_lines() {
+        let mut s = Side::new(&format!("{HEAD}[A] A\nd,1\nc,2\nb,3\n- b2 [b],4\na,5\n\n[B] B\nz,1\ny,2\n"), true);
+        // c..a selected: d stays first; across a group line each side sorts on its own
+        let (c, a) = (at(&s, "c,"), at(&s, "a,"));
+        assert_eq!(sort_lines(&mut s, c, a), 3);
+        assert_eq!(body(&s), "[A] A\nd,1\na,5\nb,3\n- b2 [b],4\nc,2\n\n[B] B\nz,1\ny,2\n");
+        let (d, z) = (at(&s, "d,"), at(&s, "y,"));
+        assert_eq!(sort_lines(&mut s, d, z), 6);
+        // from a `- ` line: it stays under its item
+        let (b2, d) = (at(&s, "- b2"), at(&s, "d,"));
+        let before = body(&s);
+        sort_lines(&mut s, b2, d);
+        assert_eq!(body(&s), before);
+        assert_eq!(body(&s), "[A] A\na,5\nb,3\n- b2 [b],4\nc,2\nd,1\n\n[B] B\ny,2\nz,1\n");
+    }
+
+    #[test]
+    fn sorts_a_group() {
+        let mut s = Side::new(&format!("{HEAD}[A] A\nzed,1\n- sub [zed],2\nAlpha,3\nbeta,4\n\n[A-X] inner\nz,1\ny,2\n\n[B] B\nq,1\np,2\n"), true);
+        let i = at(&s, "beta");
+        let got = sort_group(&mut s, i);
+        assert_eq!(got.map(|g| g.1), Some(3));
+        assert_eq!(body(&s), "[A] A\nAlpha,3\nbeta,4\nzed,1\n- sub [zed],2\n\n[A-X] inner\nz,1\ny,2\n\n[B] B\nq,1\np,2\n");
+        // on the inner group's line: only its rows
+        let i = at(&s, "[A-X]");
+        sort_group(&mut s, i);
+        assert!(body(&s).contains("[A-X] inner\ny,2\nz,1\n\n[B] B\nq,1\np,2"));
+        // no rows of its own
+        let mut e = Side::new(&format!("{HEAD}[A] A\n[A-X] inner\nx,1\n"), true);
+        assert_eq!(sort_group(&mut e, 0 + HEAD.lines().count()), None);
     }
 
     #[test]
@@ -849,6 +1138,75 @@ mod tests {
         assert_eq!(body(&b), "[A] A\nz,25\n");
     }
 
+    fn dpair(main: &str, more: &str) -> (Side, Side, Order, [bool; 3]) {
+        let a = Side::of(main, Format::Dict);
+        let b = Side::of(more, Format::Dict);
+        let bl = blank_style(&a, &b);
+        (a, b, Order::default(), bl)
+    }
+
+    #[test]
+    fn dictionary_kinds() {
+        let s = Side::of("# a\n1 N x = 1\n- 2 N y = 2\n\n# s t (u)\n3 N z = 3\n", Format::Dict);
+        assert_eq!(s.kinds[0], Kind::Group { level: 0, key: "# a".into() });
+        assert_eq!(s.kinds[4], Kind::Group { level: 0, key: "# s t (u)".into() });
+        assert_eq!((s.kinds[1].clone(), s.kinds[3].clone()), (Kind::Item, Kind::Blank));
+        assert_eq!(family_root(&s, 2), 1);
+        assert_eq!(freq("- 2 N y = 2"), 2);
+        let p = std::path::Path::new("/x/dictionaries/de/life/animals.main.txt");
+        assert_eq!(Format::guess(p, ""), Format::Dict);
+        assert_eq!(Format::guess(std::path::Path::new("/x/cities.main.csv"), ""), Format::Csv);
+        assert_eq!(Format::guess(std::path::Path::new("/x/a.main.txt"), "# a\n1 N x = 1\n"), Format::Dict);
+        assert_eq!(Format::guess(std::path::Path::new("/x/a.main.txt"), "[A] a\nx\n"), Format::Text);
+    }
+
+    #[test]
+    fn family_moves_whole_by_freq() {
+        let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n- 2 N xx = 1b\n2 N y = 2\n\n# c\n1 N z = 3\n", "# a\n3 N q = 4\n3 N r = 5\n");
+        // a `- ` line clicked: its family moves, into more's section at its FREQ place (before the 3s)
+        let i = at(&a, "- 2 N xx");
+        let got = move_lines(&mut a, &mut b, i, i, &o, &bl);
+        assert_eq!(a.text(), "# a\n2 N y = 2\n\n# c\n1 N z = 3\n");
+        assert_eq!(b.text(), "# a\n1 N x = 1\n- 2 N xx = 1b\n3 N q = 4\n3 N r = 5\n");
+        assert_eq!(got, Some(1));
+        // a 3 into main: after the last of FREQ <= 3
+        let i = at(&b, "3 N r");
+        move_item(&mut b, &mut a, i, &o, &bl);
+        assert_eq!(a.text(), "# a\n2 N y = 2\n3 N r = 5\n\n# c\n1 N z = 3\n");
+        // a section made in more, in the sections' order, a blank line between; the emptied one in main taken out
+        let i = at(&a, "1 N z");
+        move_item(&mut a, &mut b, i, &o, &bl);
+        assert_eq!(a.text(), "# a\n2 N y = 2\n3 N r = 5\n");
+        assert_eq!(b.text(), "# a\n1 N x = 1\n- 2 N xx = 1b\n3 N q = 4\n\n# c\n1 N z = 3\n");
+        // a whole section: before the one after it
+        let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n\n# b\n1 N y = 2\n2 N w = 3\n\n# c\n1 N z = 3\n", "# a\n3 N q = 4\n\n# c\n3 N r = 5\n");
+        let h = at(&a, "# b");
+        move_lines(&mut a, &mut b, h, h, &o, &bl);
+        assert_eq!(a.text(), "# a\n1 N x = 1\n\n# c\n1 N z = 3\n");
+        assert_eq!(b.text(), "# a\n3 N q = 4\n\n# b\n1 N y = 2\n2 N w = 3\n\n# c\n3 N r = 5\n");
+        // into an empty more, and a section placed before the first
+        let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n\n# b\n1 N y = 2\n", "");
+        let i = at(&a, "1 N y");
+        move_item(&mut a, &mut b, i, &o, &bl);
+        assert_eq!(b.text(), "# b\n1 N y = 2\n");
+        let i = at(&a, "1 N x");
+        move_item(&mut a, &mut b, i, &o, &bl);
+        assert_eq!(b.text(), "# a\n1 N x = 1\n\n# b\n1 N y = 2\n");
+        assert_eq!(a.text(), "");
+        // several lines selected: each family once
+        let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n- 2 N xx = 1b\n2 N y = 2\n3 N z = 3\n", "# a\n3 N q = 4\n");
+        move_lines(&mut a, &mut b, 2, 3, &o, &bl);
+        assert_eq!(a.text(), "# a\n3 N z = 3\n");
+        assert_eq!(b.text(), "# a\n1 N x = 1\n- 2 N xx = 1b\n2 N y = 2\n3 N q = 4\n");
+    }
+
+    #[test]
+    fn empty_sections_dropped() {
+        let mut s = Side::of("# a\n1 N x = 1\n\n# b\n\n# c\n1 N z = 3\n\n# d\n", Format::Dict);
+        assert!(drop_empty_groups(&mut s));
+        assert_eq!(s.text(), "# a\n1 N x = 1\n\n# c\n1 N z = 3\n");
+    }
+
     #[test]
     fn group_before_the_first() {
         let (mut a, mut b, o, bl) = pair("[B] B\nq,9\n", "[A] A\nz,25\n\n[B] B\nr,1\n");
@@ -912,5 +1270,97 @@ mod welle {
             eprintln!("{n}: {} picks, {bad} not the same, order {order:?}, blank {blank:?}", picks.len().min(60));
         }
         assert!(checked > 0);
+    }
+}
+
+/// On welle's dictionaries (when they are there): a family moved to the other half and back leaves both halves as
+/// they were whenever its FREQ place is where it stood (after the last family of FREQ <= its own), and always keeps
+/// every family, the sections and their blank lines. `cargo test -- --ignored`
+#[cfg(test)]
+mod welle_dicts {
+    use super::*;
+    const DIR: &str = "../welle/data/dictionaries";
+
+    /// The sections as (heading, families) -- what a move must keep, whatever the order of equal FREQs.
+    fn shape(s: &Side) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = vec![];
+        for (j, k) in s.kinds.iter().enumerate() {
+            match k {
+                Kind::Group { key, .. } => out.push((key.clone(), vec![])),
+                Kind::Item if !is_child(&s.lines[j]) => {
+                    let e = after_children(s, j);
+                    if let Some(last) = out.last_mut() {
+                        last.1.push(s.lines[j..e].join("\n"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for o in &mut out {
+            o.1.sort();
+        }
+        out
+    }
+
+    /// Well formed as welle writes the halves: no empty section, one blank line before every section but the
+    /// first, none elsewhere, none at the end.
+    fn well_formed(s: &Side) -> bool {
+        let bs = s.body_start();
+        (bs..s.lines.len()).all(|j| match s.kinds[j] {
+            Kind::Blank => j + 1 < s.lines.len() && matches!(s.kinds[j + 1], Kind::Group { .. }) && j > bs,
+            Kind::Group { .. } => (j == bs || s.kinds[j - 1] == Kind::Blank) && j + 1 < s.lines.len() && s.kinds[j + 1] == Kind::Item,
+            _ => true,
+        })
+    }
+
+    #[test]
+    #[ignore]
+    fn round_trips() {
+        let Ok(out) = std::process::Command::new("find").args([DIR, "-name", "*.main.txt"]).output() else { return };
+        let mut mains: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().filter(|l| !l.contains("/_")).map(str::to_string).collect();
+        mains.sort();
+        let (mut checked, mut same, mut expected_same) = (0, 0, 0);
+        for (n, m) in mains.iter().enumerate() {
+            if n % 3 != 0 {
+                continue; // (a third of the topics: enough)
+            }
+            let main = std::fs::read_to_string(m).unwrap();
+            let more = std::fs::read_to_string(m.replace(".main.", ".more.")).unwrap_or_default();
+            let a0 = Side::of(&main, Format::Dict);
+            let b0 = Side::of(&more, Format::Dict);
+            let blank = blank_style(&a0, &b0);
+            assert!(well_formed(&a0) && well_formed(&b0), "{m}: not as welle writes them");
+            let roots = |s: &Side, main: bool| -> Vec<(bool, usize)> {
+                s.kinds.iter().enumerate().filter(|(j, k)| **k == Kind::Item && !is_child(&s.lines[*j])).map(|(j, _)| (main, j)).collect()
+            };
+            let picks: Vec<(bool, usize)> = roots(&a0, true).into_iter().step_by(7).chain(roots(&b0, false).into_iter().step_by(11)).take(40).collect();
+            for (from_main, i) in picks {
+                let (mut a, mut b) = (a0.clone(), b0.clone());
+                let (src, dst) = if from_main { (&mut a, &mut b) } else { (&mut b, &mut a) };
+                let line = src.lines[i].clone();
+                // (it comes back exactly when it stands after the last family of FREQ <= its own, and before every other)
+                let f = freq(&line);
+                let sec = src.path_at(i);
+                let range = (sec[0] + 1, src.extent(sec[0]));
+                let own = own_items(src, range.0, range.1);
+                let k = own.iter().position(|&j| j == i).unwrap();
+                let fits = own[k + 1..].iter().all(|&j| freq(&src.lines[j]) > f) && (k == 0 || freq(&src.lines[own[k - 1]]) <= f);
+                let at = move_item(src, dst, i, &Order::default(), &blank).unwrap();
+                assert_eq!(dst.lines[at], line);
+                assert!(well_formed(src) && well_formed(dst), "{m}: `{line}` moved: not well formed");
+                let back = move_item(dst, src, at, &Order::default(), &blank).unwrap();
+                assert_eq!(src.lines[back], line);
+                assert_eq!((shape(&a), shape(&b)), (shape(&a0), shape(&b0)), "{m}: `{line}` and back: families or sections differ");
+                let exact = a.text() == main && b.text() == more;
+                if fits {
+                    expected_same += 1;
+                    assert!(exact, "{m}: `{line}` does not come back to its place");
+                }
+                same += exact as usize;
+                checked += 1;
+            }
+        }
+        eprintln!("{checked} families moved and back: {same} exactly as they were ({expected_same} expected so), all well formed");
+        assert!(checked > 100);
     }
 }

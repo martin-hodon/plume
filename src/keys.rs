@@ -14,8 +14,8 @@ pub const SPECIAL: &[&str] = &["move_click", "move_key"];
 pub const ACTIONS: &[&str] = &[
     "new", "open", "quick_open", "save", "save_as", "save_all", "close", "quit", "reload", "next_file", "prev_file", "toggle_files", "files_or_folder",
     "find", "find_next", "find_prev", "replace", "goto_line", "duplicate_line", "delete_line", "move_line_up",
-    "move_line_down", "toggle_comment", "wrap_lines", "zoom_in", "zoom_out", "zoom_reset", "next_group", "prev_group", "move_item", "other_side",
-    "toggle_view", "next_change", "prev_change", "edit_keys", "reload_keys",
+    "move_line_down", "toggle_comment", "wrap_lines", "zoom_in", "zoom_out", "zoom_reset", "next_group", "prev_group", "sort_group", "move_item", "other_side",
+    "toggle_view", "next_change", "prev_change", "edit_keys", "reload_keys", "edit_words",
 ];
 
 pub fn path() -> PathBuf {
