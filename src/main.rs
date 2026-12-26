@@ -7,6 +7,7 @@ mod changes;
 mod dict;
 mod dictview;
 mod file;
+mod fold;
 mod folder;
 mod keys;
 mod pair;

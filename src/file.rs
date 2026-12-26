@@ -512,6 +512,20 @@ pub fn paths(files: &[gio::File]) -> Vec<PathBuf> {
     files.iter().filter_map(|f| f.path()).collect()
 }
 
+/// A pane divided in the middle each time it is shown -- once it is laid out (before that its size is 0).
+pub fn halve_when_shown(p: &gtk::Paned) {
+    p.connect_map(|p| {
+        p.add_tick_callback(|p, _| {
+            let n = if p.orientation() == gtk::Orientation::Horizontal { p.width() } else { p.height() };
+            if n <= 1 {
+                return gtk::glib::ControlFlow::Continue;
+            }
+            p.set_position(n / 2);
+            gtk::glib::ControlFlow::Break
+        });
+    });
+}
+
 #[cfg(test)]
 mod same_tests {
     use super::*;

@@ -1,10 +1,10 @@
 //! A dictionary across languages as one page: its sections on the left; the section chosen as ROWS on the right -- a
 //! concept a row, `concept | primary language's entry | the others' ...` for the languages shown -- in two lists, MAIN
-//! above and MORE below, split by the PRIMARY language: a concept is in main when its family in the primary
+//! above and MORE below, split by the PRIMARY language: a concept is in main when its entry in the primary
 //! language is in that language's main file, else (in its more file, or the primary has no entry for it) in more.
 //! The primary's text in the normal colour, the others' dimmer and in italics. An entry is edited in place (Enter in
 //! an empty one adds it -- to that language's more file --, Enter in an emptied one deletes the line); Ctrl+click on a
-//! row, or the move key (Tab) in it, moves the primary language's family to its other file (Ctrl+Z undoes it).
+//! row, or the move key (Tab) in it, moves the primary language's entry, alone, to its other file (Ctrl+Z undoes it).
 //! The files' own text in tabs (`toggle_view`): a language in halves as its pair, main beside more.
 
 use crate::dict;
@@ -63,13 +63,13 @@ pub struct DictView {
     section: RefCell<String>,
     names: RefCell<Vec<String>>,
     /// the concept index's sections (the tie-break of a topic's halves)
-    order: HashMap<String, usize>,
+    pub order: HashMap<String, usize>,
     rows: RefCell<Vec<RowInfo>>,
     /// a concept just moved: its row lit when the lists are made again
     flash_key: RefCell<Option<String>>,
     quiet: Cell<bool>,
     me: RefCell<Weak<DictView>>,
-    /// the window's: move the family at (file, line) to its other half -- Some(to more) if moved
+    /// the window's: move the entry at (file, line) to its other half -- Some(to more) if moved
     pub on_move: RefCell<Option<MoveHook>>,
     /// the window's joint undo (redo): true if it undid a move
     pub on_undo: RefCell<Option<Box<dyn Fn(bool) -> bool>>>,
@@ -78,6 +78,8 @@ pub struct DictView {
     pub is_move: RefCell<Option<Box<dyn Fn(Option<gdk::Key>, gdk::ModifierType) -> bool>>>,
     /// the primary language changed (the session remembers it)
     pub on_primary: RefCell<Option<Box<dyn Fn()>>>,
+    /// Concepts or Text chosen (true: Text): the window keeps it for every dictionary
+    pub on_view: RefCell<Option<Box<dyn Fn(bool)>>>,
 }
 
 /// Each language's topic as one text (its halves merged).
@@ -127,10 +129,7 @@ impl DictView {
         let (main_scroll, main_box) = list(&main_title);
         let (more_scroll, more_box) = list(&more_title);
         let lists = gtk::Paned::builder().orientation(gtk::Orientation::Vertical).start_child(&main_box).end_child(&more_box).wide_handle(true).build();
-        lists.connect_map(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.set_position(p.height() / 2));
-        });
+        file::halve_when_shown(&lists);
         let paned = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&gtk::ScrolledWindow::builder().child(&secs).width_request(200).hscrollbar_policy(gtk::PolicyType::Never).build())
@@ -162,10 +161,7 @@ impl DictView {
                         p.set_end_child(Some(&b));
                     }
                 }
-                p.connect_map(|p| {
-                    let p = p.clone();
-                    glib::idle_add_local_once(move || p.set_position(p.width() / 2));
-                });
+                file::halve_when_shown(&p);
                 notebook.append_page(&p, Some(&gtk::Label::new(Some(&format!("{l}  main ⇄ more")))));
             } else {
                 let v = files[hs[0]].view();
@@ -209,6 +205,7 @@ impl DictView {
             on_say: RefCell::default(),
             is_move: RefCell::default(),
             on_primary: RefCell::default(),
+            on_view: RefCell::default(),
         });
         *me.me.borrow_mut() = Rc::downgrade(&me);
 
@@ -264,6 +261,9 @@ impl DictView {
             if let Some(d) = w.upgrade() {
                 if s.visible_child_name().as_deref() == Some("concepts") {
                     d.refresh();
+                }
+                if let Some(f) = d.on_view.borrow().as_ref() {
+                    f(d.showing_text());
                 }
             }
         });
@@ -322,8 +322,11 @@ impl DictView {
     }
 
     pub fn toggle_view(&self) {
-        let to = if self.stack.visible_child_name().as_deref() == Some("concepts") { "text" } else { "concepts" };
-        self.stack.set_visible_child_name(to);
+        self.show_text(!self.showing_text());
+    }
+
+    pub fn show_text(&self, text: bool) {
+        self.stack.set_visible_child_name(if text { "text" } else { "concepts" });
     }
 
     pub fn showing_text(&self) -> bool {
@@ -447,7 +450,7 @@ impl DictView {
         let snap = self.snapshot();
         let parsed = self.parse(&snap);
         let shown = self.shown.borrow().clone();
-        let q = self.filter.text().to_lowercase();
+        let q = crate::fold::Query::new(&self.filter.text());
         let gaps_only = self.gaps_only.is_active();
         let section = self.section.borrow().clone();
         let names = if q.is_empty() { vec![section.clone()] } else { self.names.borrow().clone() };
@@ -475,8 +478,8 @@ impl DictView {
                     continue;
                 }
                 if !q.is_empty() {
-                    let hit = c.key.to_lowercase().contains(&q)
-                        || c.cells.iter().enumerate().any(|(li, es)| es.iter().any(|&e| snap.merged[li].lines[e].to_lowercase().contains(&q)));
+                    let hit = q.fits(&c.key)
+                        || c.cells.iter().enumerate().any(|(li, es)| es.iter().any(|&e| q.fits(&snap.merged[li].lines[e])));
                     if !hit {
                         continue;
                     }
@@ -595,7 +598,7 @@ impl DictView {
             cells.append(&col);
         }
         row.append(&cells);
-        // (Ctrl+click on it, or the move key in it: the primary language's family to its other file)
+        // (Ctrl+click on it, or the move key in it: the primary language's entry to its other file)
         let g = gtk::GestureClick::builder().button(1).propagation_phase(gtk::PropagationPhase::Capture).build();
         let w = self.me.borrow().clone();
         g.connect_pressed(move |g, n, _, _| {
@@ -635,10 +638,10 @@ impl DictView {
             }
             w = x.parent();
         }
-        self.say("move_item: click into a row first (or Ctrl+click it): its primary language's family moves");
+        self.say("move_item: click into a row first (or Ctrl+click it): its primary language's entry moves");
     }
 
-    /// Row `at`'s concept: the primary language's family to that language's other file.
+    /// Row `at`'s concept: the primary language's entry to that language's other file.
     fn move_row(&self, at: usize) {
         let (key, primary) = match self.rows.borrow().get(at) {
             Some(r) => (r.key.clone(), r.primary),

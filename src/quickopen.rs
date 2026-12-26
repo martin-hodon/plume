@@ -2,6 +2,7 @@
 //! tree of the file shown (else the folder plume started in); its files are listed once each time, skipping what no
 //! one edits by hand (.git, node_modules, target, __pycache__, local, temp).
 
+use crate::fold::fold;
 use gtk::glib;
 use gtk::prelude::*;
 use std::path::{Path, PathBuf};
@@ -49,14 +50,14 @@ fn walk(root: &Path) -> Vec<String> {
     out
 }
 
-/// The paths matching `q` (every word of it in the path, case ignored), the best first: the last word in the file's
+/// The paths matching `q` (every word of it in the path; case, diacritics, `_` ignored), the best first: the last word in the file's
 /// own name, then the shorter path.
 pub fn matches<'a>(files: &'a [String], q: &str) -> Vec<&'a str> {
-    let words: Vec<String> = q.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let words: Vec<String> = q.split_whitespace().map(fold).collect();
     let mut hits: Vec<(bool, usize, &str)> = files
         .iter()
         .filter_map(|f| {
-            let l = f.to_lowercase();
+            let l = fold(f);
             if !words.iter().all(|w| l.contains(w.as_str())) {
                 return None;
             }

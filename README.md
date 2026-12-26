@@ -23,6 +23,7 @@ open; the binary is under 1 MB.
 Every file has line numbers, the colours of its language (GtkSourceView's guess), and undo. A file that another
 program changed is read again when the window is focused (if it has no changes here; else the status line says so).
 The files open when plume closes open again next time (`~/.config/plume/session.txt`). Files dropped on the window open.
+In the sidebar's *Folder* a main/more pair is one row (`animals.txt ⇄`), opened as the pair.
 
 ### Main/more pairs
 
@@ -32,7 +33,7 @@ welle's map lists (`data/map/*.main.csv`, `*.more.csv`): comments and the CSV he
     [US] United States      a country (level 1)
     [US-AL] Alabama         a state: a code with `-` (level 2)
     Huntsville,...          an item, in the groups above it
-    - Madison [Huntsville]  a line that belongs to the item above (moves with it)
+    - Madison [Huntsville]  a line that belongs to the item above (stays, plain, when that moves)
 
 **Ctrl+click** an item — or press **Tab** (or Ctrl+M) on its line, or on several selected lines — and it moves to the other
 file:
@@ -64,9 +65,10 @@ cursor's group (while shown), after the wheel the group of the top line.
 A dictionary's topic in two halves (welle's `data/dictionaries/<lang>/<folder>/<file>.main.txt` + `.more.txt`, read
 as one by its `code/tools/deutsch/pairs.py`) is a pair too — in the dictionary's **Text** tabs (below), or opened as a
 pair where it has no other languages. Its groups are the `# section` lines (every `#` line, as pairs.py reads them),
-its item a **family**: a root line `FREQ POS WORD … = …` and the `- ` lines under it, which move as one (Ctrl+click or
-Tab on any of its lines). A family goes into the same section of the other file — made if missing, among the
-sections in both files' order — at its place **by FREQ**: after the last family there of FREQ ≤ its own (at the
+its item an **entry** `FREQ POS WORD … = …`, which moves **alone**: the `- ` lines under a root stay behind where they
+are, plain (their `- ` gone); a `- ` line moved goes plain. Only a selection of a root with `- ` lines under it keeps
+those together, and a whole section its families. An entry goes into the same section of the other file — made if missing, among the
+sections in both files' order (by the concept index where only one file has them) — at its place **by FREQ**: after the last family there of FREQ ≤ its own (at the
 section's top if there is none); one blank line between sections, an emptied section taken out. Ctrl+click a section
 heading and the whole section moves. Ctrl+Z undoes a move in both files, the halves follow each other by section, as
 in any pair. The status line: `moved de `3 AN zahm …` to main, by FREQ`.
@@ -86,12 +88,12 @@ the sections — `main · more · gaps` counts — and shows the one chosen as *
 
 - the rows in two lists, **main** above and **more** below, split by the **primary language** (the *primary* menu, or
   click a language's header; the file opened makes the first one; the session remembers it): a concept is in main
-  when the primary language's family for it is in its main file, in more when it is in its more file **or the
+  when the primary language's entry for it is in its main file, in more when it is in its more file **or the
   primary has no entry for it**;
 - the primary's entries in the normal colour, the other languages' dimmer and in italics (light and dark theme);
 - **Ctrl+click a row**, or **Tab** in it (move_key; Ctrl+M or the Move button on the row the focus is in), and the
-  primary language's **family** moves to its other file (the pair's rules above — the row moves to the other list,
-  lit a moment, its derived concepts with it); a concept the primary lacks: the status line says so, nothing moves.
+  primary language's **entry** moves to its other file — that language's files only, and that entry only (the pair's
+  rules above — the row moves to the other list, lit a moment); a concept the primary lacks: the status line says so, nothing moves.
   **Ctrl+Z** undoes the move in both files (Ctrl+Shift+Z redoes it);
 - edit an entry in place — the change goes into its file at once;
 - **Enter in an empty entry** (`add · … = koza`) adds the line to that language's **more** file (a topic in one
@@ -101,8 +103,8 @@ the sections — `main · more · gaps` counts — and shows the one chosen as *
   both over the two halves.
 
 **Text** (`toggle_view`, Ctrl+T) shows the files themselves, a tab per language: a language in halves as its **pair**,
-main beside more, with everything a pair does (moving families, Ctrl+Z in both, following, Ctrl+plus/minus,
-`other_side`). Save (Ctrl+S) writes every changed file, each half on its own.
+main beside more, with everything a pair does (moving entries, Ctrl+Z in both, following, Ctrl+plus/minus,
+`other_side`). Concepts or Text is one choice for every dictionary, and the session remembers it. Save (Ctrl+S) writes every changed file, each half on its own.
 
 ### The selected word, everywhere
 
@@ -126,6 +128,7 @@ views and a dictionary's rows only: Tab writes nothing there, and still indents 
 | close, quit | Ctrl+W, Ctrl+Q (asking about unsaved changes) |
 | next_file, prev_file, toggle_files | Ctrl+Page Down / Up, F9 (the list on the left) |
 | find, find_next, find_prev, replace | Ctrl+F, F3, Shift+F3, Ctrl+H — case, whole word, regular expressions. Ctrl+F keeps the last text (all of it selected: typing replaces it), or takes the selection; F3 with the bar closed finds the last text again. In a **pair** find runs through both halves as one text — main, then more, then round to main — the match selected and shown in the half that has it (`2 of 5 · in more`); Replace All replaces in both |
+| (loosely) | find, *search all sections* and quick open ignore **diacritics** and the separators **`\|`** and **`_`**, in the text and in what is typed: `verarg` finds `ver\|ärgern`. Exactly: with *regular expressions* on, and while the replace row is shown (Ctrl+H) |
 | goto_line | Ctrl+L: `:123` in the find bar |
 | duplicate_line, delete_line, move_line_up/down, toggle_comment | Ctrl+Shift+D, Ctrl+Shift+K, Alt+Up/Down, Ctrl+/ |
 | wrap_lines, zoom_in/out/reset | Alt+Z, Ctrl+Alt+plus/minus, Ctrl+0 |
@@ -161,6 +164,7 @@ the typing (a quarter second after it stops), and git's copy is read again when 
 |---|---|
 | `src/pair.rs` | the main/more model: lines, groups, the order found, moving; `Format::Dict` for a dictionary's halves (sections, families, FREQ) (no GTK; unit tests, and `cargo test -- --ignored` round-trips welle's own lists and dictionary halves) |
 | `src/dict.rs` | the dictionary model: a topic across languages (its halves), the halves read as one (`merge`, as pairs.py; `--ignored` compares with `pairs.py cat`), sections, concepts, where a new line goes (no GTK; tests) |
+| `src/fold.rs` | searching loosely: no diacritics, through `\|` and `_` |
 | `src/app.rs` | the window, actions, find, saving, the pairs of a document (a pair; a dictionary's per language): moving, joint undo, following |
 | `src/dictview.rs` | the dictionary page: sections, the rows split main/more by the primary language, the Text tabs |
 | `src/file.rs` | a file in a buffer; editor views; line edits that keep the cursor and undo; the selected word's other places lit (`Same`) |

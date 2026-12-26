@@ -1,5 +1,6 @@
 //! The sidebar's folder page: the folder the current file is in, its files and subfolders (opened by a click,
-//! a folder unfolded), beside the list of the open files.
+//! a folder unfolded), beside the list of the open files. A main/more pair is one row (`animals.txt ⇄`).
+use crate::dict::topic_name;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use std::cell::RefCell;
@@ -25,18 +26,26 @@ fn is_dir(fi: &gio::FileInfo) -> bool {
     fi.file_type() == gio::FileType::Directory
 }
 
-/// A folder's entries: no hidden ones, the folders first, then by name (case aside).
+/// `X.main.EXT` or `X.more.EXT` with the other one beside it.
+fn is_half(fi: &gio::FileInfo) -> bool {
+    let name = fi.name();
+    let n = name.to_string_lossy();
+    let other = if n.contains(".main.") { n.replacen(".main.", ".more.", 1) } else { n.replacen(".more.", ".main.", 1) };
+    other != n && !is_dir(fi) && file_of(fi).and_then(|f| f.path()).is_some_and(|p| p.with_file_name(other).is_file())
+}
+
+/// A folder's entries: no hidden ones, of a pair its main file alone (it opens as the pair), the folders first, then by name (case aside).
 fn listing(dir: &gio::File) -> gio::ListModel {
     let dl = gtk::DirectoryList::new(Some(ATTRS), Some(dir));
     let filter = gtk::CustomFilter::new(|o| {
         let Some(fi) = o.downcast_ref::<gio::FileInfo>() else { return false };
         let n = fi.name();
         let n = n.to_string_lossy();
-        !fi.is_hidden() && !n.starts_with('.') && !SKIP.contains(&n.as_ref())
+        !fi.is_hidden() && !n.starts_with('.') && !SKIP.contains(&n.as_ref()) && !(n.contains(".more.") && is_half(fi))
     });
     let sorter = gtk::CustomSorter::new(|a, b| {
         let (a, b) = (a.downcast_ref::<gio::FileInfo>().unwrap(), b.downcast_ref::<gio::FileInfo>().unwrap());
-        let key = |f: &gio::FileInfo| (!is_dir(f), f.display_name().to_lowercase());
+        let key = |f: &gio::FileInfo| (!is_dir(f), topic_name(&f.display_name()).to_lowercase());
         key(a).cmp(&key(b)).into()
     });
     gtk::SortListModel::new(Some(gtk::FilterListModel::new(Some(dl), Some(filter))), Some(sorter)).upcast()
@@ -61,9 +70,12 @@ impl Folder {
             let n = fi.display_name();
             if is_dir(&fi) {
                 l.set_markup(&format!("<b>{}/</b>", glib::markup_escape_text(&n)));
+            } else if is_half(&fi) {
+                l.set_markup(&format!("{} <span alpha=\"55%\">⇄</span>", glib::markup_escape_text(&topic_name(&n))));
             } else {
                 l.set_text(&n);
             }
+            l.set_tooltip_text(is_half(&fi).then_some("main ⇄ more: two files, opened as one"));
         });
         let view = gtk::ListView::new(None::<gtk::NoSelection>, Some(factory));
         view.set_single_click_activate(true);

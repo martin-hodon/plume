@@ -172,6 +172,8 @@ pub struct App {
     repl_box: gtk::Box,
     repl: gtk::Entry,
     ssettings: sourceview5::SearchSettings,
+    /// the find bar's text is a regular expression
+    find_regex: Cell<bool>,
     /// the views' search contexts (a pair's two)
     search: RefCell<Vec<sourceview5::SearchContext>>,
     /// the find entry's last text (its own is emptied when the bar closes)
@@ -186,6 +188,8 @@ pub struct App {
     font: Cell<f64>,
     css: gtk::CssProvider,
     wrap: Cell<bool>,
+    /// the dictionaries show their Text, not their Concepts (one choice for all: a page takes it when it is shown)
+    dict_text: Cell<bool>,
     closing: Cell<bool>,
     me: RefCell<Weak<App>>,
 }
@@ -255,7 +259,7 @@ impl App {
         }
         header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).build());
         let move_btn = gtk::Button::with_label("Move ⇄");
-        move_btn.set_tooltip_text(Some("Move the item, group or selected lines to the other file -- in a dictionary's rows the primary language's family of the row the focus is in (move_item or Tab; or click it holding the move_click key, Ctrl)"));
+        move_btn.set_tooltip_text(Some("Move the item, group or selected lines to the other file -- in a dictionary's rows the primary language's entry of the row the focus is in (move_item or Tab; or click it holding the move_click key, Ctrl)"));
         move_btn.set_action_name(Some("win.move_item"));
         move_btn.set_focus_on_click(false); // (a dictionary's row: the one the focus is in moves)
         header.pack_end(&move_btn);
@@ -343,6 +347,7 @@ impl App {
             repl_box,
             repl,
             ssettings,
+            find_regex: Cell::new(false),
             search: RefCell::default(),
             find_text: RefCell::default(),
             last_hit: RefCell::default(),
@@ -353,6 +358,7 @@ impl App {
             font: Cell::new(FONT),
             css,
             wrap: Cell::new(false),
+            dict_text: Cell::new(false),
             closing: Cell::new(false),
             me: RefCell::new(Weak::new()),
         });
@@ -373,6 +379,9 @@ impl App {
             if let (Some(a), Some(row)) = (w.upgrade(), row) {
                 let d = a.docs.borrow().get(row.index() as usize).cloned();
                 if let Some(d) = d {
+                    if let Kind::Dict(dv) = &d.kind {
+                        dv.show_text(a.dict_text.get());
+                    }
                     a.stack.set_visible_child(&d.page);
                     a.search.borrow_mut().clear();
                     a.update_chrome();
@@ -402,10 +411,16 @@ impl App {
         });
         for (b, flag) in [(case, 0), (word, 1), (regex, 2)] {
             let s = me.ssettings.clone();
+            let w = Rc::downgrade(&me);
             b.connect_toggled(move |b| match flag {
                 0 => s.set_case_sensitive(b.is_active()),
                 1 => s.set_at_word_boundaries(b.is_active()),
-                _ => s.set_regex_enabled(b.is_active()),
+                _ => {
+                    if let Some(a) = w.upgrade() {
+                        a.find_regex.set(b.is_active());
+                        a.set_query(&a.find.text());
+                    }
+                }
             });
         }
         let w = Rc::downgrade(&me);
@@ -787,15 +802,12 @@ impl App {
             }
         }
         // (the halves even once the window is laid out)
-        paned.connect_map(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.set_position(p.width() / 2));
-        });
+        file::halve_when_shown(&paned);
         let d = self.add_doc(files, views, paned.upcast(), Kind::Pair { csv }, heads, vec![[0, 1]], fmt);
         let i = focus_more as usize;
         d.last.set(i);
         d.views[i].grab_focus();
-        let what = if fmt == pair::Format::Dict { "a family (a root line and its - lines) or a section" } else { "an item or a group line" };
+        let what = if fmt == pair::Format::Dict { "an entry (its - lines stay, plain) or a section" } else { "an item or a group line" };
         self.say(&format!("main ⇄ more: {}click {what} to move it to the other file{}; Ctrl+plus/minus: the next/previous group", mod_label(self.move_mod.get()), self.move_key_hint()));
         Ok(())
     }
@@ -832,11 +844,12 @@ impl App {
         }
         let split = topic.langs.iter().filter(|l| l.split()).count();
         let halves = if split > 0 { format!(", {split} of them in main ⇄ more halves (the primary language's decides main or more)") } else { String::new() };
-        self.say(&format!("{} in {n} languages{halves}: a concept a row (toggle_view: the files' text)", dict::topic_name(&opened.file_name().unwrap_or_default().to_string_lossy())));
+        let view = if self.dict_text.get() { "the files' text (toggle_view: a concept a row)" } else { "a concept a row (toggle_view: the files' text)" };
+        self.say(&format!("{} in {n} languages{halves}: {view}", dict::topic_name(&opened.file_name().unwrap_or_default().to_string_lossy())));
         Ok(())
     }
 
-    /// The dictionary page's moves (a row: the primary language's family), undo, status line.
+    /// The dictionary page's moves (a row: the primary language's entry), undo, status line.
     fn hook_dict(&self, d: &Rc<Doc>, dv: &Rc<DictView>) {
         let (wa, wd) = (Rc::downgrade(&self.me()), Rc::downgrade(d));
         *dv.on_move.borrow_mut() = Some(Box::new(move |fi, line| {
@@ -878,6 +891,14 @@ impl App {
         *dv.on_primary.borrow_mut() = Some(Box::new(move || {
             if let Some(a) = wa.upgrade() {
                 a.save_session();
+            }
+        }));
+        let wa = Rc::downgrade(&self.me());
+        *dv.on_view.borrow_mut() = Some(Box::new(move |text| {
+            if let Some(a) = wa.upgrade() {
+                if a.dict_text.replace(text) != text {
+                    a.save_session();
+                }
             }
         }));
     }
@@ -1098,6 +1119,9 @@ impl App {
     pub fn save_session(&self) {
         let cur = self.list.selected_row().map_or(0, |r| r.index());
         let mut out = format!("# plume: the files open when it was closed (the shown one: current)\ncurrent {cur}\n");
+        if self.dict_text.get() {
+            out.push_str("view text\n"); // (the dictionaries' page: Text, not Concepts)
+        }
         for d in self.docs.borrow().iter() {
             // (the first file there: a dictionary's first half may be still to be made)
             let path = d.files.iter().find_map(|f| f.path.borrow().clone().filter(|p| p.is_file())).or_else(|| d.files[0].path.borrow().clone());
@@ -1122,6 +1146,8 @@ impl App {
         for l in t.lines() {
             if let Some(n) = l.strip_prefix("current ") {
                 cur = n.parse().unwrap_or(0);
+            } else if l == "view text" {
+                self.dict_text.set(true);
             } else if let Some(lang) = l.strip_prefix("primary ") {
                 if let Some(p) = paths.last() {
                     primary.push((PathBuf::clone(p), lang.trim().to_string()));
@@ -1169,6 +1195,10 @@ impl App {
                 self.find.set_text(&t);
                 self.find_changed(); // (now, not after the entry's delay: the entry's text selected below stays so)
             }
+        }
+        let t = self.find.text();
+        if self.set_query(&t) && !t.is_empty() && !t.starts_with(':') {
+            self.find_here(); // (to replace: exactly; else loosely -- not what was found before)
         }
         self.find.grab_focus();
         if prefill.is_some() {
@@ -1266,10 +1296,25 @@ impl App {
         (at > 0).then(|| (counts[..i].iter().sum::<i32>() + at, counts.iter().sum()))
     }
 
+    /// What is searched for: a regular expression as typed; to replace, the text exactly; else loosely -- no diacritics,
+    /// through `|` and `_` (fold.rs). False if it was that already.
+    fn set_query(&self, t: &str) -> bool {
+        let t = if t.starts_with(':') { "" } else { t };
+        let exact = self.repl_box.is_visible() && !self.find_regex.get();
+        let q = if exact || self.find_regex.get() { t.to_string() } else { crate::fold::pattern(t) };
+        if self.ssettings.search_text().map(|g| g.to_string()).unwrap_or_default() == q && self.ssettings.is_regex_enabled() != exact {
+            return false;
+        }
+        self.ssettings.set_search_text(None);
+        self.ssettings.set_regex_enabled(!exact);
+        self.ssettings.set_search_text((!q.is_empty()).then_some(q.as_str()));
+        true
+    }
+
     fn find_changed(&self) {
         let t = self.find.text().to_string();
         if let Some(n) = t.strip_prefix(':') {
-            self.ssettings.set_search_text(None);
+            self.set_query(&t);
             if let (Ok(n), Some(d)) = (n.trim().parse::<usize>(), self.current()) {
                 file::show_line(d.view(), n.saturating_sub(1));
             }
@@ -1278,14 +1323,16 @@ impl App {
         if !t.is_empty() {
             *self.find_text.borrow_mut() = t.clone();
         }
-        if self.ssettings.search_text().map(|g| g.to_string()).unwrap_or_default() == t {
+        if !self.set_query(&t) {
             return; // (searched already)
         }
-        self.ssettings.set_search_text(if t.is_empty() { None } else { Some(&t) });
-        if t.is_empty() {
-            return;
+        if !t.is_empty() {
+            self.find_here();
         }
-        // (from where the selection starts: the match there stays)
+    }
+
+    /// The first match from where the selection starts (the match there stays).
+    fn find_here(&self) {
         if let Some((d, ctx, cur)) = self.contexts() {
             let b = ctx[cur].0.buffer();
             let from = b.selection_bounds().map(|(s, _)| s).unwrap_or_else(|| b.iter_at_mark(&b.get_insert()));
@@ -1317,7 +1364,7 @@ impl App {
                 return;
             }
             self.find.set_text(&t);
-            self.ssettings.set_search_text(Some(&t));
+            self.set_query(&t);
         }
         let Some((d, ctx, cur)) = self.contexts() else { return };
         let b = ctx[cur].0.buffer();
@@ -1715,7 +1762,7 @@ impl App {
         }
     }
 
-    /// Move the items (families, groups) on lines `a..=z` of file `fi` to the other half of its pair: both files changed
+    /// Move the items (entries, groups) on lines `a..=z` of file `fi` to the other half of its pair: both files changed
     /// as one undo step each, the move recorded for Ctrl+Z in both.
     fn move_in_pair(&self, d: &Rc<Doc>, fi: usize, a: usize, z: usize) -> Result<Moved, String> {
         let Some((p, side)) = d.pair_at(fi) else { return Err("move_item: only in a main/more pair".into()) };
@@ -1724,13 +1771,16 @@ impl App {
         let (st, dt) = (sf.text(), df.text());
         let mut s = pair::Side::of(&st, d.fmt);
         let mut t = pair::Side::of(&dt, d.fmt);
+        if let Kind::Dict(dv) = &d.kind {
+            s.sections = dv.order.clone();
+        }
         let dict = d.fmt == pair::Format::Dict;
         let order = if dict { pair::Order::default() } else { pair::detect_order(&s, &t) };
         let blank = pair::blank_style(&s, &t);
-        let items = |x: &pair::Side| x.kinds.iter().enumerate().filter(|(j, k)| **k == pair::Kind::Item && !(dict && pair::is_child(&x.lines[*j]))).count();
+        let items = |x: &pair::Side| x.kinds.iter().filter(|k| **k == pair::Kind::Item).count();
         let before = items(&s);
         let Some(at) = pair::move_lines(&mut s, &mut t, a, z, &order, &blank) else {
-            return Err(if dict { "nothing to move there: a family (its root or - line) or a section heading moves".into() } else { "nothing to move there: an item or a group line moves".into() });
+            return Err(if dict { "nothing to move there: an entry or a section heading moves".into() } else { "nothing to move there: an item or a group line moves".into() });
         };
         let moved = before - items(&s);
         let (sn, tn) = (s.text(), t.text());
@@ -1749,7 +1799,7 @@ impl App {
                 _ => String::new(),
             };
             let first = t.lines.get(at).cloned().unwrap_or_default();
-            let what = if moved == 1 { format!("`{}`", first.chars().take(60).collect::<String>()) } else { format!("{moved} families") };
+            let what = if moved == 1 { format!("`{}`", first.chars().take(60).collect::<String>()) } else { format!("{moved} entries") };
             format!("moved {lang}{what} to {to}, by FREQ · Ctrl+Z undoes it in both")
         } else {
             let cols = s.columns();

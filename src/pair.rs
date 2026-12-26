@@ -17,8 +17,9 @@
 //!
 //! A DICTIONARY's topic in two halves (welle's `data/dictionaries/<lang>/life/animals.main.txt` + `.more.txt`,
 //! `Format::Dict`) is a pair too: every `#` line is a section (level 0; as welle's pairs.py reads them), an item is a
-//! FAMILY -- a root line `FREQ POS WORD ... = ...` and the `- ` lines under it, moved as one -- placed in its section
-//! by FREQ (after the last family of FREQ <= its own), the sections parted by one blank line.
+//! ENTRY `FREQ POS WORD ... = ...`, moved alone: the `- ` lines under a root stay behind, plain, where they are, and a
+//! `- ` line moved goes plain (a selection of a root and `- ` lines under it, and a whole section, keep them together).
+//! It is placed in its section by FREQ (after the last family of FREQ <= its own), the sections parted by one blank line.
 
 /// What a line is.
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +91,8 @@ pub struct Side {
     csv: bool,
     dict: bool,
     newline_end: bool,
+    /// a dictionary's sections, by place (its concept index): where one goes that only one half has
+    pub sections: std::collections::HashMap<String, usize>,
 }
 
 impl Side {
@@ -101,7 +104,7 @@ impl Side {
         let newline_end = text.ends_with('\n') || text.is_empty();
         let body = text.strip_suffix('\n').unwrap_or(text);
         let lines: Vec<String> = if text.is_empty() { vec![] } else { body.split('\n').map(str::to_string).collect() };
-        let mut s = Side { lines, kinds: vec![], csv: fmt == Format::Csv, dict: fmt == Format::Dict, newline_end };
+        let mut s = Side { lines, kinds: vec![], csv: fmt == Format::Csv, dict: fmt == Format::Dict, newline_end, sections: Default::default() };
         s.classify();
         s
     }
@@ -639,7 +642,7 @@ fn find_spot(src: &Side, dst: &Side, sp: &Spot) -> Result<(usize, usize), (usize
     // (a dictionary: the sections in the order of both halves read as one -- welle's pairs.py)
     let merged;
     let src_order = if src.dict {
-        merged = crate::dict::merge_heads(&sp.sib_orders[d], &sibs.iter().map(|&j| dst.key(j).1).collect::<Vec<_>>(), &Default::default());
+        merged = crate::dict::merge_heads(&sp.sib_orders[d], &sibs.iter().map(|&j| dst.key(j).1).collect::<Vec<_>>(), &src.sections);
         &merged
     } else {
         &sp.sib_orders[d]
@@ -693,7 +696,7 @@ pub fn move_item(src: &mut Side, dst: &mut Side, i: usize, order: &Order, blank:
         return None;
     }
     if src.dict {
-        return move_family(src, dst, i, blank);
+        return move_entry(src, dst, i, 1, blank);
     }
     let end = if is_child(&src.lines[i]) { i + 1 } else { after_children(src, i) };
     let heads = src.path_at(i);
@@ -760,25 +763,22 @@ pub fn freq(line: &str) -> u32 {
     line.trim_start_matches("- ").split(' ').next().and_then(|f| f.parse().ok()).unwrap_or(u32::MAX)
 }
 
-/// The root line of the family line `i` is in (a dictionary's): itself, or the line above its `- ` lines.
-pub fn family_root(s: &Side, i: usize) -> usize {
-    let mut r = i;
-    while r > 0 && is_child(&s.lines[r]) && s.kinds[r - 1] == Kind::Item {
-        r -= 1;
+/// A dictionary's: move `n` lines from line `i` of `src` -- an entry, and `- ` lines right under it that go with it -- to
+/// the same section of `dst` -- made, in the sections' order, if `dst` has none -- after the last family there of
+/// FREQ <= its own (at the section's top if none); a section left empty taken out. A `- ` line moved goes plain; the
+/// `- ` lines of a root moved that do not go with it stay where they are, plain. Returns the entry's line in `dst`.
+fn move_entry(src: &mut Side, dst: &mut Side, i: usize, n: usize, blank: &[bool; 3]) -> Option<usize> {
+    let (root, end) = (i, i + n);
+    if !is_child(&src.lines[root]) {
+        for j in end..after_children(src, root) {
+            src.lines[j] = unchild(&src.lines[j]);
+        }
     }
-    r
-}
-
-/// A dictionary's: move the family line `i` is in (its root and `- ` lines) to the same section of `dst` -- made, in
-/// the sections' order, if `dst` has none -- after the last family there of FREQ <= its own (at the section's top if
-/// none); a section left empty taken out. Returns its root's line in `dst`.
-fn move_family(src: &mut Side, dst: &mut Side, i: usize, blank: &[bool; 3]) -> Option<usize> {
-    let root = family_root(src, i);
-    let end = after_children(src, root);
     let heads = src.path_at(root);
     let sp = Spot::new(src, &heads);
     let path = sp.path.clone();
-    let family: Vec<String> = src.lines[root..end].to_vec();
+    let mut family: Vec<String> = src.lines[root..end].to_vec();
+    family[0] = unchild(&family[0]);
     let f = freq(&family[0]);
     // (where it goes: found before src changes -- the section order is both halves')
     let spot = find_spot(src, dst, &sp);
@@ -844,7 +844,12 @@ pub fn move_group(src: &mut Side, dst: &mut Side, h: usize, order: &Order, blank
     while let Some(h) = src.locate(&path) {
         let e = src.extent(h);
         let Some(i) = (h + 1..e).find(|&j| src.kinds[j] == Kind::Item) else { break };
-        let got = move_item(src, dst, i, order, blank);
+        let got = if src.dict {
+            let n = after_children(src, i) - i; // (a whole section: its families as they are)
+            move_entry(src, dst, i, n, blank)
+        } else {
+            move_item(src, dst, i, order, blank)
+        };
         first = first.or(got);
     }
     first
@@ -855,20 +860,38 @@ pub fn move_lines(src: &mut Side, dst: &mut Side, a: usize, b: usize, order: &Or
     let mut last = None;
     let b = b.min(src.lines.len().saturating_sub(1));
     if src.dict {
-        // (a family moves whole: each family -- and section -- the lines touch, once, the last first)
-        let mut at: Vec<usize> = (a..=b).filter(|&i| i < src.lines.len()).filter_map(|i| match src.kinds[i] {
-            Kind::Item => Some(family_root(src, i)),
-            Kind::Group { .. } => Some(i),
-            _ => None,
-        }).collect();
-        at.dedup();
-        for &i in at.iter().rev() {
-            let got = match src.kinds.get(i) {
-                Some(Kind::Item) => move_item(src, dst, i, order, blank),
-                Some(Kind::Group { .. }) => move_group(src, dst, i, order, blank),
-                _ => None,
+        // (each entry on the lines, a root with those of its `- ` lines that are on them too; a section whole, its
+        // entries on them with it; the first first, so that equal FREQs keep their order)
+        let mut at: Vec<(usize, usize)> = vec![]; // (line, how many go together; 0: a section)
+        let mut i = a;
+        while i <= b && i < src.lines.len() {
+            let n = match src.kinds[i] {
+                Kind::Group { .. } => {
+                    at.push((i, 0));
+                    src.extent(i) - i
+                }
+                Kind::Item => {
+                    let n = if is_child(&src.lines[i]) { 1 } else { after_children(src, i).min(b + 1) - i };
+                    at.push((i, n));
+                    n
+                }
+                _ => 1,
             };
-            last = got.or(last);
+            i += n.max(1);
+        }
+        if src.sections.is_empty() {
+            // (no index: the order they stand in now, a section emptied on the way too)
+            src.sections = src.kinds.iter().filter_map(|k| if let Kind::Group { key, .. } = k { Some(key.clone()) } else { None }).enumerate().map(|(i, k)| (k, i)).collect();
+        }
+        let all = src.lines.len();
+        for &(i, n) in &at {
+            let i = i - (all - src.lines.len()); // (what went before it is gone)
+            let had = dst.lines.len();
+            let got = if n == 0 { move_group(src, dst, i, order, blank) } else { move_entry(src, dst, i, n, blank) };
+            last = match (last, got) {
+                (Some(l), Some(g)) if g <= l => Some(l + dst.lines.len() - had), // (put above the first one's line)
+                (l, g) => l.or(g),
+            };
         }
         return last;
     }
@@ -1151,7 +1174,6 @@ mod tests {
         assert_eq!(s.kinds[0], Kind::Group { level: 0, key: "# a".into() });
         assert_eq!(s.kinds[4], Kind::Group { level: 0, key: "# s t (u)".into() });
         assert_eq!((s.kinds[1].clone(), s.kinds[3].clone()), (Kind::Item, Kind::Blank));
-        assert_eq!(family_root(&s, 2), 1);
         assert_eq!(freq("- 2 N y = 2"), 2);
         let p = std::path::Path::new("/x/dictionaries/de/life/animals.main.txt");
         assert_eq!(Format::guess(p, ""), Format::Dict);
@@ -1161,14 +1183,24 @@ mod tests {
     }
 
     #[test]
-    fn family_moves_whole_by_freq() {
+    fn entry_moves_alone_by_freq() {
         let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n- 2 N xx = 1b\n2 N y = 2\n\n# c\n1 N z = 3\n", "# a\n3 N q = 4\n3 N r = 5\n");
-        // a `- ` line clicked: its family moves, into more's section at its FREQ place (before the 3s)
-        let i = at(&a, "- 2 N xx");
-        let got = move_lines(&mut a, &mut b, i, i, &o, &bl);
-        assert_eq!(a.text(), "# a\n2 N y = 2\n\n# c\n1 N z = 3\n");
-        assert_eq!(b.text(), "# a\n1 N x = 1\n- 2 N xx = 1b\n3 N q = 4\n3 N r = 5\n");
+        // a root moved: it alone, into more's section at its FREQ place (before the 3s); its `- ` line stays, plain
+        let got = move_lines(&mut a, &mut b, 1, 1, &o, &bl);
+        assert_eq!(a.text(), "# a\n2 N xx = 1b\n2 N y = 2\n\n# c\n1 N z = 3\n");
+        assert_eq!(b.text(), "# a\n1 N x = 1\n3 N q = 4\n3 N r = 5\n");
         assert_eq!(got, Some(1));
+        // a `- ` line moved: it alone, plain; the root and its other `- ` lines stay as they are
+        let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n- 2 N x1 = 1\n- 3 N x2 = 2\n- 3 N x3 = 3\n\n# c\n1 N z = 3\n", "# a\n1 N p = 4\n- 3 N pp = 4\n3 N q = 4\n");
+        let i = at(&a, "- 3 N x2");
+        move_lines(&mut a, &mut b, i, i, &o, &bl);
+        assert_eq!(a.text(), "# a\n1 N x = 1\n- 2 N x1 = 1\n- 3 N x3 = 3\n\n# c\n1 N z = 3\n");
+        assert_eq!(b.text(), "# a\n1 N p = 4\n- 3 N pp = 4\n3 N q = 4\n3 N x2 = 2\n");
+        // the root and its first `- ` line selected: the two together, the other `- ` line stays, plain
+        move_lines(&mut a, &mut b, 1, 2, &o, &bl);
+        assert_eq!(a.text(), "# a\n3 N x3 = 3\n\n# c\n1 N z = 3\n");
+        assert_eq!(b.text(), "# a\n1 N p = 4\n- 3 N pp = 4\n1 N x = 1\n- 2 N x1 = 1\n3 N q = 4\n3 N x2 = 2\n");
+        let (mut a, mut b, o, bl) = dpair("# a\n2 N y = 2\n\n# c\n1 N z = 3\n", "# a\n1 N x = 1\n- 2 N xx = 1b\n3 N q = 4\n3 N r = 5\n");
         // a 3 into main: after the last of FREQ <= 3
         let i = at(&b, "3 N r");
         move_item(&mut b, &mut a, i, &o, &bl);
@@ -1178,12 +1210,12 @@ mod tests {
         move_item(&mut a, &mut b, i, &o, &bl);
         assert_eq!(a.text(), "# a\n2 N y = 2\n3 N r = 5\n");
         assert_eq!(b.text(), "# a\n1 N x = 1\n- 2 N xx = 1b\n3 N q = 4\n\n# c\n1 N z = 3\n");
-        // a whole section: before the one after it
-        let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n\n# b\n1 N y = 2\n2 N w = 3\n\n# c\n1 N z = 3\n", "# a\n3 N q = 4\n\n# c\n3 N r = 5\n");
+        // a whole section, its families as they are: before the one after it
+        let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n\n# b\n1 N y = 2\n- 2 N w = 3\n\n# c\n1 N z = 3\n", "# a\n3 N q = 4\n\n# c\n3 N r = 5\n");
         let h = at(&a, "# b");
         move_lines(&mut a, &mut b, h, h, &o, &bl);
         assert_eq!(a.text(), "# a\n1 N x = 1\n\n# c\n1 N z = 3\n");
-        assert_eq!(b.text(), "# a\n3 N q = 4\n\n# b\n1 N y = 2\n2 N w = 3\n\n# c\n3 N r = 5\n");
+        assert_eq!(b.text(), "# a\n3 N q = 4\n\n# b\n1 N y = 2\n- 2 N w = 3\n\n# c\n3 N r = 5\n");
         // into an empty more, and a section placed before the first
         let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n\n# b\n1 N y = 2\n", "");
         let i = at(&a, "1 N y");
@@ -1193,11 +1225,21 @@ mod tests {
         move_item(&mut a, &mut b, i, &o, &bl);
         assert_eq!(b.text(), "# a\n1 N x = 1\n\n# b\n1 N y = 2\n");
         assert_eq!(a.text(), "");
-        // several lines selected: each family once
+        // several lines selected: those entries, a `- ` line without its root plain
         let (mut a, mut b, o, bl) = dpair("# a\n1 N x = 1\n- 2 N xx = 1b\n2 N y = 2\n3 N z = 3\n", "# a\n3 N q = 4\n");
-        move_lines(&mut a, &mut b, 2, 3, &o, &bl);
-        assert_eq!(a.text(), "# a\n3 N z = 3\n");
-        assert_eq!(b.text(), "# a\n1 N x = 1\n- 2 N xx = 1b\n2 N y = 2\n3 N q = 4\n");
+        assert_eq!(move_lines(&mut a, &mut b, 2, 3, &o, &bl), Some(1));
+        assert_eq!(a.text(), "# a\n1 N x = 1\n3 N z = 3\n");
+        assert_eq!(b.text(), "# a\n2 N xx = 1b\n2 N y = 2\n3 N q = 4\n");
+        // over two sections (the second by its heading: whole), both emptied by it; the line shown is the first one's, wherever the others land
+        let (mut a, mut b, o, bl) = dpair("# a\n3 N x = 1\n- 3 N xx = 1\n1 N y = 2\n\n# b\n2 N z = 3\n2 N w = 4\n", "");
+        assert_eq!(move_lines(&mut a, &mut b, 1, 6, &o, &bl), Some(2));
+        assert_eq!(a.text(), "");
+        assert_eq!(b.text(), "# a\n1 N y = 2\n3 N x = 1\n- 3 N xx = 1\n\n# b\n2 N z = 3\n2 N w = 4\n");
+        // a section emptied before: the next one after it all the same, by the concept index
+        let (mut a, mut b, o, bl) = dpair("# b\n2 N z = 3\n", "# a\n1 N y = 2\n");
+        a.sections = [("# a".to_string(), 0), ("# b".to_string(), 1)].into();
+        move_item(&mut a, &mut b, 1, &o, &bl);
+        assert_eq!(b.text(), "# a\n1 N y = 2\n\n# b\n2 N z = 3\n");
     }
 
     #[test]
@@ -1326,28 +1368,49 @@ mod welle_dicts {
             }
             let main = std::fs::read_to_string(m).unwrap();
             let more = std::fs::read_to_string(m.replace(".main.", ".more.")).unwrap_or_default();
-            let a0 = Side::of(&main, Format::Dict);
-            let b0 = Side::of(&more, Format::Dict);
+            let mut a0 = Side::of(&main, Format::Dict);
+            let mut b0 = Side::of(&more, Format::Dict);
+            let index = crate::dict::siblings(std::path::Path::new(m)).and_then(|t| t.concepts);
+            a0.sections = crate::dict::concept_order(index.as_deref());
+            b0.sections = a0.sections.clone();
             let blank = blank_style(&a0, &b0);
             assert!(well_formed(&a0) && well_formed(&b0), "{m}: not as welle writes them");
-            let roots = |s: &Side, main: bool| -> Vec<(bool, usize)> {
-                s.kinds.iter().enumerate().filter(|(j, k)| **k == Kind::Item && !is_child(&s.lines[*j])).map(|(j, _)| (main, j)).collect()
-            };
-            let picks: Vec<(bool, usize)> = roots(&a0, true).into_iter().step_by(7).chain(roots(&b0, false).into_iter().step_by(11)).take(40).collect();
+            let entries = |s: &Side, main: bool| -> Vec<(bool, usize)> { s.kinds.iter().enumerate().filter(|(_, k)| **k == Kind::Item).map(|(j, _)| (main, j)).collect() };
+            let items = |s: &Side| -> Vec<String> { s.kinds.iter().zip(&s.lines).filter(|(k, _)| **k == Kind::Item).map(|(_, l)| l.clone()).collect() };
+            let picks: Vec<(bool, usize)> = entries(&a0, true).into_iter().step_by(7).chain(entries(&b0, false).into_iter().step_by(11)).take(40).collect();
             for (from_main, i) in picks {
                 let (mut a, mut b) = (a0.clone(), b0.clone());
                 let (src, dst) = if from_main { (&mut a, &mut b) } else { (&mut b, &mut a) };
                 let line = src.lines[i].clone();
-                // (it comes back exactly when it stands after the last family of FREQ <= its own, and before every other)
+                let root = !is_child(&line);
+                let kids = if root { after_children(src, i) - i - 1 } else { 0 };
+                // (what must be left: every other entry as it was, its own `- ` lines plain -- and in dst one more)
+                let nth = src.kinds[..i].iter().filter(|k| **k == Kind::Item).count();
+                let mut left = items(src);
+                left.remove(nth);
+                left[nth..nth + kids].iter_mut().for_each(|l| *l = unchild(l));
+                let there = items(dst);
+                // (an entry of no `- ` lines comes back -- and exactly there when it stands after
+                // the last family of FREQ <= its own, and before every other)
                 let f = freq(&line);
                 let sec = src.path_at(i);
-                let range = (sec[0] + 1, src.extent(sec[0]));
-                let own = own_items(src, range.0, range.1);
-                let k = own.iter().position(|&j| j == i).unwrap();
-                let fits = own[k + 1..].iter().all(|&j| freq(&src.lines[j]) > f) && (k == 0 || freq(&src.lines[own[k - 1]]) <= f);
+                let own = own_items(src, sec[0] + 1, src.extent(sec[0]));
+                let returns = root && kids == 0;
+                let fits = returns && {
+                    let k = own.iter().position(|&j| j == i).unwrap();
+                    own[k + 1..].iter().all(|&j| freq(&src.lines[j]) > f) && (k == 0 || freq(&src.lines[own[k - 1]]) <= f)
+                };
                 let at = move_item(src, dst, i, &Order::default(), &blank).unwrap();
-                assert_eq!(dst.lines[at], line);
+                assert_eq!(dst.lines[at], unchild(&line));
+                assert_eq!(items(src), left, "{m}: `{line}` moved: more than it changed");
+                let mut now = items(dst);
+                now.remove(dst.kinds[..at].iter().filter(|k| **k == Kind::Item).count());
+                assert_eq!(now, there, "{m}: `{line}` moved: the other file's entries changed");
                 assert!(well_formed(src) && well_formed(dst), "{m}: `{line}` moved: not well formed");
+                checked += 1;
+                if !returns {
+                    continue;
+                }
                 let back = move_item(dst, src, at, &Order::default(), &blank).unwrap();
                 assert_eq!(src.lines[back], line);
                 assert_eq!((shape(&a), shape(&b)), (shape(&a0), shape(&b0)), "{m}: `{line}` and back: families or sections differ");
@@ -1357,10 +1420,9 @@ mod welle_dicts {
                     assert!(exact, "{m}: `{line}` does not come back to its place");
                 }
                 same += exact as usize;
-                checked += 1;
             }
         }
-        eprintln!("{checked} families moved and back: {same} exactly as they were ({expected_same} expected so), all well formed");
+        eprintln!("{checked} entries moved alone, all well formed; {same} back exactly as they were ({expected_same} expected so)");
         assert!(checked > 100);
     }
 }
